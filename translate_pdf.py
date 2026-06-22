@@ -11,6 +11,7 @@ import io
 import sys
 import re
 import time
+from pathlib import Path
 import fitz  # PyMuPDF
 from deep_translator import GoogleTranslator
 
@@ -584,10 +585,36 @@ def translate_pdf(input_path: str, output_path: str) -> None:
     notify(f"完了: {os.path.basename(output_path)}")
 
 
+def default_output_path(input_path: str) -> str:
+    path = Path(input_path)
+    return str(path.with_name(f"{path.stem}_translated.pdf"))
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if not argv or argv[0] in {"-h", "--help"}:
+        print("Usage: translate <input.pdf> [output.pdf]")
+        return 0 if argv and argv[0] in {"-h", "--help"} else 1
+
+    input_path = argv[0]
+    output_path = argv[1] if len(argv) > 1 else default_output_path(input_path)
+
+    if len(argv) > 2:
+        print("Error: too many arguments", file=sys.stderr)
+        print("Usage: translate <input.pdf> [output.pdf]", file=sys.stderr)
+        return 2
+
+    if not input_path.lower().endswith(".pdf"):
+        print("Error: input file must be a PDF", file=sys.stderr)
+        return 2
+
+    if not Path(input_path).is_file():
+        print(f"Error: input file not found: {input_path}", file=sys.stderr)
+        return 2
+
+    translate_pdf(input_path, output_path)
+    return 0
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python translate_pdf.py <input.pdf> [output.pdf]")
-        sys.exit(1)
-    inp = sys.argv[1]
-    out = sys.argv[2] if len(sys.argv) > 2 else inp.replace(".pdf", "_translated.pdf")
-    translate_pdf(inp, out)
+    sys.exit(main())

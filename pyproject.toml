@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "paper-translator"
+version = "0.1.0"
+description = "Translate English academic PDFs to Japanese while preserving layout."
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = [
+    "deep-translator",
+    "fonttools",
+    "PyMuPDF",
+]
+
+[project.optional-dependencies]
+server = [
+    "flask",
+]
+
+[project.scripts]
+translate = "translate_pdf:main"
+
+[tool.setuptools]
+py-modules = ["translate_pdf", "server"]

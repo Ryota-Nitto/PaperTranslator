@@ -23,7 +23,15 @@ Paper Translator は英語の PDF を日本語に翻訳し、レイアウトを�
 ## インストール
 
 ```bash
-python3 -m pip install flask pymupdf deep-translator fonttools
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -e .
+```
+
+サーバー機能も使う場合:
+
+```bash
+python3 -m pip install -e ".[server]"
 ```
 
 ## 使い方
@@ -31,10 +39,17 @@ python3 -m pip install flask pymupdf deep-translator fonttools
 ### 1. CLI で直接翻訳
 
 ```bash
-python translate_pdf.py input.pdf output_translated.pdf
+translate input.pdf
 ```
 
-- `output_translated.pdf` を省略すると、`input_translated.pdf` が自動生成されます。
+- `input_translated.pdf` が自動生成されます。
+- 出力先を指定したい場合は `translate input.pdf output.pdf` と実行します。
+
+開発用にインストールせず直接実行する場合:
+
+```bash
+python translate_pdf.py input.pdf
+```
 
 ### 2. サーバー経由で翻訳
 
