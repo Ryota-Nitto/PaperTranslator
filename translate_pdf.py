@@ -21,6 +21,9 @@ SKIP_PATTERN = re.compile(
     r'^[\d\s\.\,\;\:\!\?\(\)\[\]\{\}\-\+\=\*\/\\\|\<\>\"\'`~@#$%^&_]+$'
 )
 
+_LAYOUT_IMPORT_WARNED = False
+_LAYOUT_RUNTIME_WARNED = False
+
 
 # ---------------------------------------------------------------------------
 # Font helpers
@@ -396,6 +399,122 @@ def block_in_table(block_rect: fitz.Rect, table_rects: list[fitz.Rect],
     return False
 
 
+# ---------------------------------------------------------------------------
+# Optional PyMuPDF Layout helpers
+# ---------------------------------------------------------------------------
+
+_TEXT_LAYOUT_CLASSES = {
+    "text",
+    "caption",
+    "title",
+    "section-header",
+    "page-header",
+    "page-footer",
+    "list-item",
+    "footnote",
+}
+
+_SKIP_LAYOUT_CLASSES = {"picture", "formula"}
+
+
+def get_layout_regions(src_doc: fitz.Document, page_num: int) -> list[dict] | None:
+    """Return layout-analysis regions in reading order when available.
+
+    The optional `pymupdf-layout` package activates PyMuPDF4LLM's layout
+    analyser. If either optional dependency is missing or fails, callers should
+    keep using regular PyMuPDF text blocks.
+    """
+    global _LAYOUT_IMPORT_WARNED, _LAYOUT_RUNTIME_WARNED
+    try:
+        import pymupdf.layout  # noqa: F401  # activates layout support
+        import pymupdf4llm
+    except Exception as e:
+        if not _LAYOUT_IMPORT_WARNED:
+            print(f"  [info] PyMuPDF Layout unavailable, using PyMuPDF blocks: {e}")
+            _LAYOUT_IMPORT_WARNED = True
+        return None
+
+    try:
+        chunks = pymupdf4llm.to_text(
+            src_doc,
+            pages=[page_num],
+            page_chunks=True,
+            use_ocr=False,
+            force_text=True,
+        )
+    except Exception as e:
+        if not _LAYOUT_RUNTIME_WARNED:
+            print(f"  [warn] PyMuPDF Layout failed, using PyMuPDF blocks: {e}",
+                  file=sys.stderr)
+            _LAYOUT_RUNTIME_WARNED = True
+        return None
+
+    if not chunks:
+        return None
+
+    chunk = chunks[0]
+    page_text = chunk.get("text", "")
+    regions: list[dict] = []
+    for box in chunk.get("page_boxes", []):
+        bbox = box.get("bbox")
+        if not bbox:
+            continue
+        rect = fitz.Rect(bbox)
+        if rect.is_empty or rect.width <= 1 or rect.height <= 1:
+            continue
+
+        pos = box.get("pos")
+        box_text = ""
+        if (
+            isinstance(pos, (tuple, list))
+            and len(pos) == 2
+            and all(isinstance(p, int) for p in pos)
+        ):
+            box_text = page_text[pos[0]:pos[1]].strip()
+
+        regions.append(
+            {
+                "index": box.get("index", len(regions)),
+                "class": box.get("class") or box.get("boxclass") or "text",
+                "rect": rect,
+                "text": box_text,
+            }
+        )
+
+    regions.sort(key=lambda region: region["index"])
+    return regions or None
+
+
+def _line_in_region(line_rect: fitz.Rect, region_rect: fitz.Rect) -> bool:
+    inter = line_rect & region_rect
+    if inter.is_empty:
+        return False
+    if line_rect.get_area() == 0:
+        return False
+    if inter.get_area() / line_rect.get_area() >= 0.45:
+        return True
+    center = (line_rect.tl + line_rect.br) / 2
+    return center in region_rect
+
+
+def block_from_layout_region(text_dict: dict, region_rect: fitz.Rect) -> dict | None:
+    """Build a PyMuPDF-like text block from lines inside a layout region."""
+    lines: list[dict] = []
+    for block in text_dict["blocks"]:
+        if block["type"] != 0:
+            continue
+        for line in block["lines"]:
+            line_rect = fitz.Rect(line["bbox"])
+            if _line_in_region(line_rect, region_rect):
+                lines.append(line)
+
+    if not lines:
+        return None
+
+    lines.sort(key=lambda line: (line["bbox"][1], line["bbox"][0]))
+    return {"type": 0, "bbox": tuple(region_rect), "lines": lines}
+
+
 def translate_table_block(
     page: fitz.Page,
     block: dict,
@@ -479,6 +598,46 @@ def _translate_paras_batch(
 # Page creation
 # ---------------------------------------------------------------------------
 
+def translate_text_block(
+    page: fitz.Page,
+    block: dict,
+    block_rect: fitz.Rect,
+    translator: GoogleTranslator,
+    mincho: fitz.Font,
+    mincho_bold: fitz.Font,
+    sans: fitz.Font,
+    sans_bold: fitz.Font,
+) -> None:
+    paras = parse_block(block)
+    if not paras:
+        return
+
+    para_texts = _translate_paras_batch(translator, [p["text"] for p in paras])
+    translated_paras: list[dict] = []
+    changed = False
+    for para, t in zip(paras, para_texts):
+        if t != para["text"]:
+            changed = True
+        translated_paras.append(
+            {"text": t, "bold": para["bold"], "indent": para["indent"]}
+        )
+    if not changed:
+        return
+
+    span = get_dominant_span(block)
+    base_size = (span["size"] if span else 10.0) * 0.88
+
+    page.draw_rect(block_rect, color=(1, 1, 1), fill=(1, 1, 1))
+    for size in [base_size, base_size * 0.9, base_size * 0.8,
+                 base_size * 0.7, base_size * 0.6]:
+        if fill_para_list(page, block_rect, translated_paras,
+                          mincho, mincho_bold, sans, sans_bold, size):
+            break
+    else:
+        fill_para_list(page, block_rect, translated_paras,
+                       mincho, mincho_bold, sans, sans_bold, base_size * 0.6)
+
+
 def create_translated_page(
     trans_page: fitz.Page,
     src_page: fitz.Page,
@@ -494,6 +653,28 @@ def create_translated_page(
         flags=fitz.TEXT_PRESERVE_WHITESPACE | fitz.TEXT_PRESERVE_LIGATURES,
     )
     table_rects = get_table_rects(src_page)
+    layout_regions = get_layout_regions(src_page.parent, src_page.number)
+
+    if layout_regions:
+        for region in layout_regions:
+            layout_class = region["class"]
+            if layout_class in _SKIP_LAYOUT_CLASSES:
+                continue
+
+            block_rect = region["rect"]
+            block = block_from_layout_region(text_dict, block_rect)
+            if block is None:
+                continue
+
+            if layout_class == "table" or block_in_table(block_rect, table_rects):
+                translate_table_block(trans_page, block, translator,
+                                      mincho, mincho_bold, sans, sans_bold)
+                continue
+
+            if layout_class in _TEXT_LAYOUT_CLASSES:
+                translate_text_block(trans_page, block, block_rect, translator,
+                                     mincho, mincho_bold, sans, sans_bold)
+        return
 
     for block in text_dict["blocks"]:
         if block["type"] != 0:
@@ -506,34 +687,8 @@ def create_translated_page(
                                   mincho, mincho_bold, sans, sans_bold)
             continue
 
-        paras = parse_block(block)
-        if not paras:
-            continue
-
-        para_texts = _translate_paras_batch(translator, [p["text"] for p in paras])
-        translated_paras: list[dict] = []
-        changed = False
-        for para, t in zip(paras, para_texts):
-            if t != para["text"]:
-                changed = True
-            translated_paras.append(
-                {"text": t, "bold": para["bold"], "indent": para["indent"]}
-            )
-        if not changed:
-            continue
-
-        span = get_dominant_span(block)
-        base_size = (span["size"] if span else 10.0) * 0.88
-
-        trans_page.draw_rect(block_rect, color=(1, 1, 1), fill=(1, 1, 1))
-        for size in [base_size, base_size * 0.9, base_size * 0.8,
-                     base_size * 0.7, base_size * 0.6]:
-            if fill_para_list(trans_page, block_rect, translated_paras,
-                              mincho, mincho_bold, sans, sans_bold, size):
-                break
-        else:
-            fill_para_list(trans_page, block_rect, translated_paras,
-                           mincho, mincho_bold, sans, sans_bold, base_size * 0.6)
+        translate_text_block(trans_page, block, block_rect, translator,
+                             mincho, mincho_bold, sans, sans_bold)
 
 
 # ---------------------------------------------------------------------------
