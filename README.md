@@ -51,6 +51,23 @@ translate input.pdf
 python translate_pdf.py input.pdf
 ```
 
+### macOS クイックアクション
+
+Finder で PDF を選択し、右クリックメニューの「クイックアクション」から翻訳を実行できます。
+
+```bash
+python3 scripts/install_quick_action.py
+```
+
+インストール後:
+
+1. Finder で PDF ファイルを選択します。
+2. 右クリックして「クイックアクション」→「Paper Translator」を選びます。
+3. 実行中はメニューバーに `PDF n/N` の形式でページ進捗が表示されます。
+4. 同じフォルダに `*_translated.pdf` が作成され、完了後にプレビュー.appで開きます。
+
+ログは `~/Library/Logs/PaperTranslator/quick-action.log` に保存されます。
+
 ## 注意点
 
 - `translate_pdf.py` は日本語フォントを明示的に指定しており、macOS 環境向けのパスを前提としています。

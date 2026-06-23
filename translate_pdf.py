@@ -1214,21 +1214,21 @@ def notify(message: str) -> None:
 
 def translate_pdf(input_path: str, output_path: str) -> None:
     import os
-    print(f"Opening: {input_path}")
+    print(f"Opening: {input_path}", flush=True)
     source_doc = fitz.open(input_path)
     output_doc = fitz.open()
     translator = TranslationService(source="en", target="ja")
     mincho, mincho_bold, sans, sans_bold = load_fonts()
 
     total = len(source_doc)
-    print(f"Pages: {total}")
+    print(f"Pages: {total}", flush=True)
     notify(f"開始: 全{total}ページ")
 
     for page_num in range(total):
-        print(f"[{page_num + 1}/{total}] Copying original...")
+        print(f"[{page_num + 1}/{total}] Copying original...", flush=True)
         output_doc.insert_pdf(source_doc, from_page=page_num, to_page=page_num)
 
-        print(f"[{page_num + 1}/{total}] Translating...")
+        print(f"[{page_num + 1}/{total}] Translating...", flush=True)
         output_doc.insert_pdf(source_doc, from_page=page_num, to_page=page_num)
         trans_page = output_doc[-1]
         create_translated_page(trans_page, source_doc[page_num],
@@ -1236,7 +1236,7 @@ def translate_pdf(input_path: str, output_path: str) -> None:
 
         notify(f"{page_num + 1}/{total}ページ 翻訳完了")
 
-    print(f"Saving: {output_path}")
+    print(f"Saving: {output_path}", flush=True)
     output_doc.save(output_path, garbage=4, deflate=True)
     output_doc.close()
     source_doc.close()
@@ -1245,9 +1245,10 @@ def translate_pdf(input_path: str, output_path: str) -> None:
         "Translation stats: "
         f"requests={stats.requests}, batches={stats.batch_requests}, "
         f"cache_hits={stats.cache_hits}, skipped={stats.skipped}, "
-        f"errors={stats.errors}"
+        f"errors={stats.errors}",
+        flush=True,
     )
-    print("Done.")
+    print("Done.", flush=True)
     notify(f"完了: {os.path.basename(output_path)}")
 
 
