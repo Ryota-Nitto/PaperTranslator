@@ -11,6 +11,7 @@ import io
 import sys
 import re
 import time
+from dataclasses import dataclass
 from pathlib import Path
 import fitz  # PyMuPDF
 from deep_translator import GoogleTranslator
@@ -23,6 +24,11 @@ SKIP_PATTERN = re.compile(
 
 _LAYOUT_IMPORT_WARNED = False
 _LAYOUT_RUNTIME_WARNED = False
+_NETWORK_UNAVAILABLE_PATTERNS = (
+    "Failed to resolve",
+    "nodename nor servname provided",
+    "NameResolutionError",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -99,13 +105,14 @@ def fill_textbox_mixed(
     mincho: fitz.Font,
     sans: fitz.Font,
     fontsize: float,
+    line_height_factor: float = 1.32,
 ) -> bool:
     """Render mixed JP/ASCII text into rect with per-character font selection.
 
     \\n in text is treated as a paragraph break (moves to next line).
     Returns True if all text fit, False if clipped.
     """
-    line_height = fontsize * 1.45
+    line_height = fontsize * line_height_factor
 
     tw = fitz.TextWriter(page.rect)
     x = rect.x0
@@ -152,6 +159,7 @@ def fill_para_list(
     sans: fitz.Font,
     sans_bold: fitz.Font,
     fontsize: float,
+    line_height_factor: float = 1.32,
 ) -> bool:
     """Render a list of formatted paragraphs into rect.
 
@@ -160,7 +168,7 @@ def fill_para_list(
     Bold paragraphs use heavy font variants.
     Returns True if all text fit, False if clipped.
     """
-    line_height = fontsize * 1.45
+    line_height = fontsize * line_height_factor
     tw = fitz.TextWriter(page.rect)
     x = rect.x0
     y = rect.y0 + fontsize
@@ -214,6 +222,9 @@ def should_translate(text: str) -> bool:
     text = text.strip()
     if len(text) < 4:
         return False
+    words = re.findall(r"[A-Za-z][A-Za-z'-]*", text)
+    if len(words) == 1 and len(words[0]) < 8:
+        return False
     if SKIP_PATTERN.match(text):
         return False
     alpha = sum(c.isalpha() for c in text)
@@ -222,8 +233,148 @@ def should_translate(text: str) -> bool:
     return True
 
 
-def translate_block(translator: GoogleTranslator, text: str) -> str:
+@dataclass
+class TranslationStats:
+    requests: int = 0
+    cache_hits: int = 0
+    skipped: int = 0
+    batch_requests: int = 0
+    errors: int = 0
+
+
+class TranslationService:
+    """Small batching/caching wrapper around GoogleTranslator."""
+
+    def __init__(self, source: str = "en", target: str = "ja",
+                 throttle_seconds: float = 0.0, max_chars: int = 4200):
+        self.source = source
+        self.target = target
+        self.throttle_seconds = throttle_seconds
+        self.max_chars = max_chars
+        self.translator = GoogleTranslator(source=source, target=target)
+        self.cache: dict[str, str] = {}
+        self.stats = TranslationStats()
+        self.network_unavailable = False
+
+    def _remember_error(self, exc: Exception, context: str) -> None:
+        self.stats.errors += 1
+        message = _compact_error_message(str(exc))
+        print(f"  [warn] {context}: {message}", file=sys.stderr)
+        if any(pattern in message for pattern in _NETWORK_UNAVAILABLE_PATTERNS):
+            self.network_unavailable = True
+
+    def _throttle(self) -> None:
+        if self.throttle_seconds > 0:
+            time.sleep(self.throttle_seconds)
+
+    def translate_one(self, text: str) -> str:
+        if not should_translate(text):
+            self.stats.skipped += 1
+            return text
+        if text in self.cache:
+            self.stats.cache_hits += 1
+            return self.cache[text]
+        if self.network_unavailable:
+            return text
+
+        try:
+            result = self.translator.translate(text)
+            self.stats.requests += 1
+            self._throttle()
+            translated = result if result else text
+            self.cache[text] = translated
+            return translated
+        except Exception as e:
+            self._remember_error(e, "translation error")
+            return text
+
+    def translate_many(self, texts: list[str]) -> list[str]:
+        result = list(texts)
+        pending: list[tuple[int, str]] = []
+        long_pending: list[tuple[int, str]] = []
+
+        for i, text in enumerate(texts):
+            if not should_translate(text):
+                self.stats.skipped += 1
+            elif text in self.cache:
+                self.stats.cache_hits += 1
+                result[i] = self.cache[text]
+            elif len(text) > self.max_chars // 2:
+                long_pending.append((i, text))
+            else:
+                pending.append((i, text))
+
+        if self.network_unavailable:
+            return result
+
+        for chunk in self._chunks(pending):
+            translated = self._translate_chunk(chunk)
+            if translated is None:
+                for i, text in chunk:
+                    result[i] = self.translate_one(text)
+            else:
+                for i, text in chunk:
+                    value = translated.get(i, text)
+                    if _looks_untranslated(text, value):
+                        value = self.translate_one(text)
+                    self.cache[text] = value
+                    result[i] = value
+
+        for i, text in long_pending:
+            result[i] = self.translate_one(text)
+
+        return result
+
+    def _chunks(self, items: list[tuple[int, str]]) -> list[list[tuple[int, str]]]:
+        chunks: list[list[tuple[int, str]]] = []
+        current: list[tuple[int, str]] = []
+        current_len = 0
+        for item in items:
+            marker_len = len(f"\n<<<PT{item[0]}>>>\n")
+            item_len = marker_len + len(item[1])
+            if current and current_len + item_len > self.max_chars:
+                chunks.append(current)
+                current = []
+                current_len = 0
+            current.append(item)
+            current_len += item_len
+        if current:
+            chunks.append(current)
+        return chunks
+
+    def _translate_chunk(self, chunk: list[tuple[int, str]]) -> dict[int, str] | None:
+        if len(chunk) == 1:
+            i, text = chunk[0]
+            return {i: self.translate_one(text)}
+
+        combined = "\n".join(f"<<<PT{i}>>>\n{text}" for i, text in chunk)
+        try:
+            translated = self.translator.translate(combined)
+            self.stats.requests += 1
+            self.stats.batch_requests += 1
+            self._throttle()
+        except Exception as e:
+            self._remember_error(e, "batch translation error")
+            return None
+
+        parsed: dict[int, str] = {}
+        matches = list(re.finditer(r"<<<PT(\d+)>>>", translated or ""))
+        if len(matches) != len(chunk):
+            return None
+
+        for n, match in enumerate(matches):
+            start = match.end()
+            end = matches[n + 1].start() if n + 1 < len(matches) else len(translated)
+            parsed[int(match.group(1))] = translated[start:end].strip()
+
+        return parsed
+
+
+def translate_block(translator: GoogleTranslator | TranslationService, text: str) -> str:
     """Translate text, preserving \\n paragraph breaks."""
+    if isinstance(translator, TranslationService):
+        return "\n".join(translator.translate_many(text.split("\n")))
+
     paragraphs = text.split("\n")
     translated = []
     for para in paragraphs:
@@ -231,12 +382,30 @@ def translate_block(translator: GoogleTranslator, text: str) -> str:
     return "\n".join(translated)
 
 
+def _compact_error_message(message: str, limit: int = 700) -> str:
+    caused_by = message.find(" (Caused by ")
+    if len(message) <= limit:
+        return message
+    if caused_by > 0:
+        head = message[:min(caused_by, limit // 2)].rstrip()
+        tail = message[caused_by:]
+        remaining = max(80, limit - len(head) - 4)
+        return head + " ... " + tail[-remaining:].lstrip()
+    return message[:limit].rstrip() + "..."
+
+
+def _looks_untranslated(source: str, translated: str) -> bool:
+    if source.strip() != translated.strip():
+        return False
+    words = re.findall(r"[A-Za-z][A-Za-z'-]*", source)
+    return len(words) >= 6
+
+
 def _translate_para(translator: GoogleTranslator, text: str) -> str:
     if not should_translate(text):
         return text
     try:
         result = translator.translate(text)
-        time.sleep(0.05)
         return result if result else text
     except Exception as e:
         print(f"  [warn] translation error: {e}", file=sys.stderr)
@@ -515,10 +684,241 @@ def block_from_layout_region(text_dict: dict, region_rect: fitz.Rect) -> dict | 
     return {"type": 0, "bbox": tuple(region_rect), "lines": lines}
 
 
+def _is_pseudo_table_region(region: dict) -> bool:
+    text = region.get("text", "").lower()
+    return "abstract" in text or "article" in text or "keywords" in text
+
+
+def _text_blocks_in_region(text_dict: dict, region_rect: fitz.Rect) -> list[dict]:
+    blocks: list[dict] = []
+    for block in text_dict["blocks"]:
+        if block["type"] != 0:
+            continue
+        block_rect = fitz.Rect(block["bbox"])
+        if _line_in_region(block_rect, region_rect):
+            blocks.append(block)
+    blocks.sort(key=lambda block: (block["bbox"][1], block["bbox"][0]))
+    return blocks
+
+
+def is_scanned_page(page: fitz.Page) -> bool:
+    image_area = 0.0
+    page_area = page.rect.get_area()
+    if page_area <= 0:
+        return False
+    for image in page.get_images(full=True):
+        xref = image[0]
+        for rect in page.get_image_rects(xref):
+            image_area += rect.get_area()
+    return image_area / page_area > 0.65
+
+
+def _plain_para_is_useful(text: str) -> bool:
+    cleaned = text.strip()
+    if len(cleaned) < 12:
+        return False
+    alpha = sum(c.isalpha() for c in cleaned)
+    return alpha / max(len(cleaned), 1) >= 0.25
+
+
+def _line_text(line: dict) -> str:
+    return "".join(span["text"] for span in line["spans"]).strip()
+
+
+def _normalize_ocr_spaces(text: str) -> str:
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+([,.;:!?)])", r"\1", text)
+    text = re.sub(r"([(])\s+", r"\1", text)
+    return text
+
+
+def _join_ocr_lines(lines: list[str]) -> str:
+    result = ""
+    for line in lines:
+        line = _normalize_ocr_spaces(line)
+        if not line:
+            continue
+        if not result:
+            result = line
+        elif result.endswith("-") and line[:1].islower():
+            result = result[:-1] + line
+        else:
+            result += " " + line
+    return _normalize_ocr_spaces(result)
+
+
+def _is_heading_text(text: str) -> bool:
+    letters = [c for c in text if c.isalpha()]
+    if not letters:
+        return False
+    uppercase = sum(c.isupper() for c in letters)
+    return len(text) < 90 and uppercase / len(letters) > 0.72
+
+
+def _scanned_block_to_paras(block: dict) -> list[dict]:
+    lines = [line for line in block["lines"] if _line_text(line)]
+    if not lines:
+        return []
+
+    heights = [fitz.Rect(line["bbox"]).height for line in lines]
+    median_height = sorted(heights)[len(heights) // 2] if heights else 10.0
+    paras: list[dict] = []
+    current: list[str] = []
+    prev_y1: float | None = None
+
+    for line in lines:
+        text = _line_text(line)
+        rect = fitz.Rect(line["bbox"])
+        gap = rect.y0 - prev_y1 if prev_y1 is not None else 0
+        heading = _is_heading_text(text)
+        current_is_heading = bool(current) and all(_is_heading_text(t) for t in current)
+
+        if current and (gap > median_height * 1.15 or (heading and not current_is_heading)):
+            joined = _join_ocr_lines(current)
+            if _plain_para_is_useful(joined):
+                paras.append(
+                    {
+                        "text": joined,
+                        "bold": all(_is_heading_text(t) for t in current),
+                        "indent": False,
+                    }
+                )
+            current = []
+
+        current.append(text)
+        prev_y1 = rect.y1
+
+    if current:
+        joined = _join_ocr_lines(current)
+        if _plain_para_is_useful(joined):
+            paras.append(
+                {
+                    "text": joined,
+                    "bold": all(_is_heading_text(t) for t in current),
+                    "indent": False,
+                }
+            )
+
+    return paras
+
+
+def extract_scanned_paragraphs(src_page: fitz.Page) -> list[dict]:
+    text_dict = src_page.get_text(
+        "dict",
+        flags=fitz.TEXT_PRESERVE_WHITESPACE | fitz.TEXT_PRESERVE_LIGATURES,
+    )
+    page_rect = src_page.rect
+    mid_x = (page_rect.x0 + page_rect.x1) / 2
+    blocks: list[dict] = []
+
+    for block in text_dict["blocks"]:
+        if block["type"] != 0:
+            continue
+        rect = fitz.Rect(block["bbox"])
+        raw_text = _normalize_ocr_spaces(" ".join(_line_text(line) for line in block["lines"]))
+        if not _plain_para_is_useful(raw_text):
+            continue
+        if rect.y1 < page_rect.y0 + 62 and rect.height < 18:
+            continue
+        if rect.y0 > page_rect.y1 - 120 and rect.x1 < mid_x and rect.height < 45:
+            continue
+        if rect.y0 > page_rect.y1 - 56 and rect.height < 22:
+            continue
+
+        is_column = rect.y0 > page_rect.y0 + 360 or rect.height > 120
+        column = 0 if rect.x0 < mid_x else 1
+        order = (1, column, rect.y0) if is_column else (0, rect.y0, rect.x0)
+        blocks.append({"order": order, "block": block})
+
+    blocks.sort(key=lambda item: item["order"])
+    paras: list[dict] = []
+    for item in blocks:
+        paras.extend(_scanned_block_to_paras(item["block"]))
+    return paras
+
+
+def fill_plain_columns(
+    page: fitz.Page,
+    rect: fitz.Rect,
+    paras: list[dict],
+    mincho: fitz.Font,
+    mincho_bold: fitz.Font,
+    sans: fitz.Font,
+    sans_bold: fitz.Font,
+    fontsize: float,
+) -> bool:
+    line_height = fontsize * 1.42
+    para_gap = fontsize * 0.82
+    tw = fitz.TextWriter(page.rect)
+    x = rect.x0
+    y = rect.y0 + fontsize
+
+    for para in paras:
+        font_jp = mincho_bold if para["bold"] else mincho
+        font_asc = sans_bold if para["bold"] else sans
+        if y > rect.y1:
+            return False
+
+        for token, is_ascii in tokenize_mixed(para["text"]):
+            font = font_asc if is_ascii else font_jp
+            w = font.text_length(token, fontsize)
+            if x + w > rect.x1 and x > rect.x0:
+                x = rect.x0
+                y += line_height
+                if y > rect.y1:
+                    return False
+                if is_ascii and token.startswith(" "):
+                    token = token.lstrip(" ")
+                    if not token:
+                        continue
+                    w = font.text_length(token, fontsize)
+            tw.append((x, y), token, font=font, fontsize=fontsize)
+            x += w
+
+        x = rect.x0
+        y += line_height + para_gap
+
+    tw.write_text(page)
+    return True
+
+
+def render_scanned_translation_page(
+    trans_page: fitz.Page,
+    src_page: fitz.Page,
+    translator: GoogleTranslator | TranslationService,
+    mincho: fitz.Font,
+    mincho_bold: fitz.Font,
+    sans: fitz.Font,
+    sans_bold: fitz.Font,
+) -> None:
+    plain_paras = extract_scanned_paragraphs(src_page)
+
+    texts = [para["text"] for para in plain_paras]
+    translated = (
+        translator.translate_many(texts)
+        if isinstance(translator, TranslationService)
+        else _translate_paras_batch(translator, texts)
+    )
+    for para, text in zip(plain_paras, translated):
+        para["text"] = text
+
+    trans_page.draw_rect(trans_page.rect, color=(1, 1, 1), fill=(1, 1, 1))
+    margin_x = 48
+    margin_y = 46
+    rect = fitz.Rect(margin_x, margin_y, trans_page.rect.x1 - margin_x,
+                     trans_page.rect.y1 - margin_y)
+    for size in [10.8, 10.0, 9.2, 8.4, 7.6, 6.9]:
+        if fill_plain_columns(trans_page, rect, plain_paras,
+                              mincho, mincho_bold, sans, sans_bold, size):
+            return
+    fill_plain_columns(trans_page, rect, plain_paras,
+                       mincho, mincho_bold, sans, sans_bold, 6.3)
+
+
 def translate_table_block(
     page: fitz.Page,
     block: dict,
-    translator: GoogleTranslator,
+    translator: GoogleTranslator | TranslationService,
     mincho: fitz.Font,
     mincho_bold: fitz.Font,
     sans: fitz.Font,
@@ -561,13 +961,16 @@ _BATCH_SEP = "\n\n"
 
 
 def _translate_paras_batch(
-    translator: GoogleTranslator, para_texts: list[str]
+    translator: GoogleTranslator | TranslationService, para_texts: list[str]
 ) -> list[str]:
     """Translate multiple paragraph texts in a single API call when possible.
 
     Falls back to individual calls if the batch is too long or the response
     cannot be split back into the original number of paragraphs.
     """
+    if isinstance(translator, TranslationService):
+        return translator.translate_many(para_texts)
+
     needs = [should_translate(t) for t in para_texts]
     if not any(needs):
         return list(para_texts)
@@ -602,7 +1005,7 @@ def translate_text_block(
     page: fitz.Page,
     block: dict,
     block_rect: fitz.Rect,
-    translator: GoogleTranslator,
+    translator: GoogleTranslator | TranslationService,
     mincho: fitz.Font,
     mincho_bold: fitz.Font,
     sans: fitz.Font,
@@ -624,36 +1027,61 @@ def translate_text_block(
     if not changed:
         return
 
-    span = get_dominant_span(block)
-    base_size = (span["size"] if span else 10.0) * 0.88
-
-    page.draw_rect(block_rect, color=(1, 1, 1), fill=(1, 1, 1))
-    for size in [base_size, base_size * 0.9, base_size * 0.8,
-                 base_size * 0.7, base_size * 0.6]:
-        if fill_para_list(page, block_rect, translated_paras,
-                          mincho, mincho_bold, sans, sans_bold, size):
-            break
-    else:
-        fill_para_list(page, block_rect, translated_paras,
-                       mincho, mincho_bold, sans, sans_bold, base_size * 0.6)
+    render_text_block(page, block, block_rect, translated_paras,
+                      mincho, mincho_bold, sans, sans_bold)
 
 
-def create_translated_page(
-    trans_page: fitz.Page,
-    src_page: fitz.Page,
-    translator: GoogleTranslator,
+def _expanded_text_rect(rect: fitz.Rect, page_rect: fitz.Rect) -> fitz.Rect:
+    expanded = fitz.Rect(rect)
+    expanded.x0 = max(page_rect.x0 + 2, expanded.x0 - 1.0)
+    expanded.x1 = min(page_rect.x1 - 2, expanded.x1 + 1.5)
+    expanded.y0 = max(page_rect.y0 + 2, expanded.y0 - 1.0)
+    expanded.y1 = min(page_rect.y1 - 2, expanded.y1 + 2.0)
+    return expanded
+
+
+def render_text_block(
+    page: fitz.Page,
+    block: dict,
+    block_rect: fitz.Rect,
+    translated_paras: list[dict],
     mincho: fitz.Font,
     mincho_bold: fitz.Font,
     sans: fitz.Font,
     sans_bold: fitz.Font,
 ) -> None:
-    """Translate text on trans_page (an in-place copy of src_page)."""
-    text_dict = src_page.get_text(
-        "dict",
-        flags=fitz.TEXT_PRESERVE_WHITESPACE | fitz.TEXT_PRESERVE_LIGATURES,
-    )
-    table_rects = get_table_rects(src_page)
-    layout_regions = get_layout_regions(src_page.parent, src_page.number)
+    span = get_dominant_span(block)
+    base_size = (span["size"] if span else 10.0) * 0.9
+    text_rect = _expanded_text_rect(block_rect, page.rect)
+
+    page.draw_rect(block_rect, color=(1, 1, 1), fill=(1, 1, 1))
+    for size, line_height in [
+        (base_size, 1.30),
+        (base_size * 0.92, 1.28),
+        (base_size * 0.84, 1.25),
+        (base_size * 0.76, 1.22),
+        (base_size * 0.68, 1.20),
+        (base_size * 0.60, 1.18),
+    ]:
+        if fill_para_list(page, text_rect, translated_paras,
+                          mincho, mincho_bold, sans, sans_bold,
+                          size, line_height):
+            break
+    else:
+        fill_para_list(page, text_rect, translated_paras,
+                       mincho, mincho_bold, sans, sans_bold,
+                       base_size * 0.56, 1.15)
+
+
+def collect_text_ops(
+    text_dict: dict,
+    src_doc: fitz.Document,
+    page_num: int,
+    table_rects: list[fitz.Rect],
+) -> tuple[list[dict], list[dict]]:
+    layout_regions = get_layout_regions(src_doc, page_num)
+    text_ops: list[dict] = []
+    table_ops: list[dict] = []
 
     if layout_regions:
         for region in layout_regions:
@@ -666,15 +1094,30 @@ def create_translated_page(
             if block is None:
                 continue
 
+            if layout_class == "table" and _is_pseudo_table_region(region):
+                for child_block in _text_blocks_in_region(text_dict, block_rect):
+                    child_paras = parse_block(child_block)
+                    if child_paras:
+                        text_ops.append(
+                            {
+                                "block": child_block,
+                                "rect": fitz.Rect(child_block["bbox"]),
+                                "paras": child_paras,
+                            }
+                        )
+                continue
+
             if layout_class == "table" or block_in_table(block_rect, table_rects):
-                translate_table_block(trans_page, block, translator,
-                                      mincho, mincho_bold, sans, sans_bold)
+                table_ops.append({"block": block})
                 continue
 
             if layout_class in _TEXT_LAYOUT_CLASSES:
-                translate_text_block(trans_page, block, block_rect, translator,
-                                     mincho, mincho_bold, sans, sans_bold)
-        return
+                paras = parse_block(block)
+                if paras:
+                    text_ops.append(
+                        {"block": block, "rect": block_rect, "paras": paras}
+                    )
+        return text_ops, table_ops
 
     for block in text_dict["blocks"]:
         if block["type"] != 0:
@@ -683,12 +1126,73 @@ def create_translated_page(
         block_rect = fitz.Rect(block["bbox"])
 
         if block_in_table(block_rect, table_rects):
-            translate_table_block(trans_page, block, translator,
-                                  mincho, mincho_bold, sans, sans_bold)
+            table_ops.append({"block": block})
             continue
 
-        translate_text_block(trans_page, block, block_rect, translator,
-                             mincho, mincho_bold, sans, sans_bold)
+        paras = parse_block(block)
+        if paras:
+            text_ops.append({"block": block, "rect": block_rect, "paras": paras})
+
+    return text_ops, table_ops
+
+
+def create_translated_page(
+    trans_page: fitz.Page,
+    src_page: fitz.Page,
+    translator: GoogleTranslator | TranslationService,
+    mincho: fitz.Font,
+    mincho_bold: fitz.Font,
+    sans: fitz.Font,
+    sans_bold: fitz.Font,
+) -> None:
+    """Translate text on trans_page (an in-place copy of src_page)."""
+    if is_scanned_page(src_page):
+        render_scanned_translation_page(trans_page, src_page, translator,
+                                        mincho, mincho_bold, sans, sans_bold)
+        return
+
+    text_dict = src_page.get_text(
+        "dict",
+        flags=fitz.TEXT_PRESERVE_WHITESPACE | fitz.TEXT_PRESERVE_LIGATURES,
+    )
+    table_rects = get_table_rects(src_page)
+    text_ops, table_ops = collect_text_ops(
+        text_dict, src_page.parent, src_page.number, table_rects
+    )
+
+    all_texts: list[str] = []
+    slots: list[tuple[dict, int]] = []
+    for op in text_ops:
+        for para_index, para in enumerate(op["paras"]):
+            slots.append((op, para_index))
+            all_texts.append(para["text"])
+
+    translated_texts = (
+        translator.translate_many(all_texts)
+        if isinstance(translator, TranslationService)
+        else _translate_paras_batch(translator, all_texts)
+    )
+
+    for (op, para_index), translated in zip(slots, translated_texts):
+        para = op["paras"][para_index]
+        para["translated"] = translated
+
+    for op in text_ops:
+        translated_paras = []
+        changed = False
+        for para in op["paras"]:
+            translated = para.get("translated", para["text"])
+            changed = changed or translated != para["text"]
+            translated_paras.append(
+                {"text": translated, "bold": para["bold"], "indent": para["indent"]}
+            )
+        if changed:
+            render_text_block(trans_page, op["block"], op["rect"], translated_paras,
+                              mincho, mincho_bold, sans, sans_bold)
+
+    # Tables and very dense grid-like regions are left untouched. Span-level
+    # translation often makes narrow cells unreadable and costs many requests.
+    _ = table_ops
 
 
 # ---------------------------------------------------------------------------
@@ -713,7 +1217,7 @@ def translate_pdf(input_path: str, output_path: str) -> None:
     print(f"Opening: {input_path}")
     source_doc = fitz.open(input_path)
     output_doc = fitz.open()
-    translator = GoogleTranslator(source="en", target="ja")
+    translator = TranslationService(source="en", target="ja")
     mincho, mincho_bold, sans, sans_bold = load_fonts()
 
     total = len(source_doc)
@@ -736,6 +1240,13 @@ def translate_pdf(input_path: str, output_path: str) -> None:
     output_doc.save(output_path, garbage=4, deflate=True)
     output_doc.close()
     source_doc.close()
+    stats = translator.stats
+    print(
+        "Translation stats: "
+        f"requests={stats.requests}, batches={stats.batch_requests}, "
+        f"cache_hits={stats.cache_hits}, skipped={stats.skipped}, "
+        f"errors={stats.errors}"
+    )
     print("Done.")
     notify(f"完了: {os.path.basename(output_path)}")
 
