@@ -42,7 +42,7 @@ python3 -m pip install -e ".[layout]"
 translate input.pdf
 ```
 
-- `input_ja.pdf` が自動生成されます。
+- `input_ja.pdf` が自動生成されます。出力PDFは原文ページと日本語ページを横並びにした2ページ/枚レイアウトです。
 - 出力先を指定したい場合は `translate input.pdf output.pdf` と実行します。
 
 開発用にインストールせず直接実行する場合:

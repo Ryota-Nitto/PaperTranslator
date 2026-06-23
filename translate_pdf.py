@@ -445,8 +445,8 @@ def get_block_text(block: dict) -> str:
             first_x0 = line["spans"][0]["bbox"][0]
             indent = first_x0 - min_x0
             gap = (line_y0 - prev_y1) if prev_y1 is not None else 0.0
-            # Indent > ~30% of font size, or gap > ~50% of font size → new para
-            if indent > font_size * 0.3 or gap > font_size * 0.5:
+            # Only clear first-line indents should start a paragraph.
+            if indent > max(font_size * 1.6, 10.0) or gap > font_size * 0.5:
                 parts.append("\n")
 
         parts.append(line_text)
@@ -484,6 +484,7 @@ def parse_block(block: dict) -> list[dict]:
         line for line in block["lines"]
         if any(span["text"].strip() for span in line["spans"])
     ]
+    lines = _merge_line_fragments(lines)
     if not lines:
         return []
 
@@ -510,7 +511,7 @@ def parse_block(block: dict) -> list[dict]:
 
         # Indentation (first span starts right of the block's min margin)
         first_x0 = line["spans"][0]["bbox"][0] if line["spans"] else min_x0
-        is_indented = (first_x0 - min_x0) > font_size * 0.3
+        is_indented = (first_x0 - min_x0) > max(font_size * 1.6, 10.0)
 
         # Large vertical gap between lines
         gap = (line_y0 - prev_y1) if prev_y1 is not None else 0.0
@@ -584,6 +585,61 @@ _TEXT_LAYOUT_CLASSES = {
 }
 
 _SKIP_LAYOUT_CLASSES = {"picture", "formula"}
+
+
+def _image_rects(src_page: fitz.Page) -> list[fitz.Rect]:
+    rects: list[fitz.Rect] = []
+    for image in src_page.get_images(full=True):
+        xref = image[0]
+        rects.extend(src_page.get_image_rects(xref))
+    return rects
+
+
+def _rect_overlaps_any(rect: fitz.Rect, others: list[fitz.Rect],
+                       threshold: float = 0.08) -> bool:
+    area = rect.get_area()
+    if area <= 0:
+        return False
+    for other in others:
+        inter = rect & other
+        if not inter.is_empty and inter.get_area() / area >= threshold:
+            return True
+    return False
+
+
+def _block_text(block: dict) -> str:
+    return " ".join(
+        "".join(span["text"] for span in line["spans"]).strip()
+        for line in block.get("lines", [])
+    ).strip()
+
+
+def _is_running_header_or_footer(rect: fitz.Rect, page_rect: fitz.Rect,
+                                 text: str) -> bool:
+    if rect.y0 < page_rect.y0 + 55 and rect.height < 16:
+        return True
+    if rect.y1 > page_rect.y1 - 55 and rect.height < 16:
+        return True
+    return text.strip().isdigit() and len(text.strip()) <= 3
+
+
+def _is_figure_or_table_caption(text: str) -> bool:
+    return bool(re.match(r"^\s*(figure|fig\.|table)\s+\d+", text, re.I))
+
+
+def _is_translatable_block(block: dict, page_rect: fitz.Rect,
+                           image_rects: list[fitz.Rect]) -> bool:
+    rect = fitz.Rect(block["bbox"])
+    text = _block_text(block)
+    if not text:
+        return False
+    if _is_running_header_or_footer(rect, page_rect, text):
+        return False
+    if _is_figure_or_table_caption(text):
+        return False
+    if _rect_overlaps_any(rect, image_rects):
+        return False
+    return True
 
 
 def get_layout_regions(src_doc: fitz.Document, page_num: int) -> list[dict] | None:
@@ -666,6 +722,49 @@ def _line_in_region(line_rect: fitz.Rect, region_rect: fitz.Rect) -> bool:
     return center in region_rect
 
 
+def _merge_line_fragments(lines: list[dict]) -> list[dict]:
+    if not lines:
+        return []
+
+    rows: list[list[dict]] = []
+    for line in sorted(lines, key=lambda item: (item["bbox"][1], item["bbox"][0])):
+        rect = fitz.Rect(line["bbox"])
+        size = line["spans"][0]["size"] if line.get("spans") else 10.0
+        if rows:
+            prev_rect = fitz.Rect(rows[-1][0]["bbox"])
+            if abs(rect.y0 - prev_rect.y0) <= max(2.0, size * 0.35):
+                rows[-1].append(line)
+                continue
+        rows.append([line])
+
+    merged: list[dict] = []
+    for row in rows:
+        row.sort(key=lambda item: item["bbox"][0])
+        if len(row) == 1:
+            merged.append(row[0])
+            continue
+
+        spans = [
+            span
+            for line in row
+            for span in line.get("spans", [])
+            if span.get("text", "").strip()
+        ]
+        if not spans:
+            continue
+
+        bbox = fitz.Rect(row[0]["bbox"])
+        for line in row[1:]:
+            bbox |= fitz.Rect(line["bbox"])
+
+        merged_span = dict(spans[0])
+        merged_span["text"] = " ".join(span["text"].strip() for span in spans)
+        merged_span["bbox"] = tuple(bbox)
+        merged.append({"bbox": tuple(bbox), "spans": [merged_span]})
+
+    return merged
+
+
 def block_from_layout_region(text_dict: dict, region_rect: fitz.Rect) -> dict | None:
     """Build a PyMuPDF-like text block from lines inside a layout region."""
     lines: list[dict] = []
@@ -680,7 +779,7 @@ def block_from_layout_region(text_dict: dict, region_rect: fitz.Rect) -> dict | 
     if not lines:
         return None
 
-    lines.sort(key=lambda line: (line["bbox"][1], line["bbox"][0]))
+    lines = _merge_line_fragments(lines)
     return {"type": 0, "bbox": tuple(region_rect), "lines": lines}
 
 
@@ -1079,51 +1178,19 @@ def collect_text_ops(
     page_num: int,
     table_rects: list[fitz.Rect],
 ) -> tuple[list[dict], list[dict]]:
-    layout_regions = get_layout_regions(src_doc, page_num)
+    src_page = src_doc[page_num]
+    page_rect = src_page.rect
+    image_rects = _image_rects(src_page)
     text_ops: list[dict] = []
     table_ops: list[dict] = []
-
-    if layout_regions:
-        for region in layout_regions:
-            layout_class = region["class"]
-            if layout_class in _SKIP_LAYOUT_CLASSES:
-                continue
-
-            block_rect = region["rect"]
-            block = block_from_layout_region(text_dict, block_rect)
-            if block is None:
-                continue
-
-            if layout_class == "table" and _is_pseudo_table_region(region):
-                for child_block in _text_blocks_in_region(text_dict, block_rect):
-                    child_paras = parse_block(child_block)
-                    if child_paras:
-                        text_ops.append(
-                            {
-                                "block": child_block,
-                                "rect": fitz.Rect(child_block["bbox"]),
-                                "paras": child_paras,
-                            }
-                        )
-                continue
-
-            if layout_class == "table" or block_in_table(block_rect, table_rects):
-                table_ops.append({"block": block})
-                continue
-
-            if layout_class in _TEXT_LAYOUT_CLASSES:
-                paras = parse_block(block)
-                if paras:
-                    text_ops.append(
-                        {"block": block, "rect": block_rect, "paras": paras}
-                    )
-        return text_ops, table_ops
 
     for block in text_dict["blocks"]:
         if block["type"] != 0:
             continue
 
         block_rect = fitz.Rect(block["bbox"])
+        if not _is_translatable_block(block, src_page.rect, image_rects):
+            continue
 
         if block_in_table(block_rect, table_rects):
             table_ops.append({"block": block})
@@ -1212,6 +1279,45 @@ def notify(message: str) -> None:
         pass
 
 
+def _fit_rect(src: fitz.Rect, dst: fitz.Rect) -> fitz.Rect:
+    scale = min(dst.width / src.width, dst.height / src.height)
+    width = src.width * scale
+    height = src.height * scale
+    x0 = dst.x0 + (dst.width - width) / 2
+    y0 = dst.y0 + (dst.height - height) / 2
+    return fitz.Rect(x0, y0, x0 + width, y0 + height)
+
+
+def create_two_up_document(source_doc: fitz.Document) -> fitz.Document:
+    """Place each adjacent pair of pages side-by-side on one full sheet."""
+    if len(source_doc) == 0:
+        return fitz.open()
+
+    base_rect = source_doc[0].rect
+    if base_rect.height >= base_rect.width:
+        sheet_width = base_rect.height
+        sheet_height = base_rect.width
+    else:
+        sheet_width = base_rect.width
+        sheet_height = base_rect.height
+
+    output_doc = fitz.open()
+    for page_num in range(0, len(source_doc), 2):
+        sheet = output_doc.new_page(width=sheet_width, height=sheet_height)
+        left_cell = fitz.Rect(0, 0, sheet_width / 2, sheet_height)
+        right_cell = fitz.Rect(sheet_width / 2, 0, sheet_width, sheet_height)
+
+        left_rect = _fit_rect(source_doc[page_num].rect, left_cell)
+        sheet.show_pdf_page(left_rect, source_doc, page_num, keep_proportion=True)
+
+        if page_num + 1 < len(source_doc):
+            right_rect = _fit_rect(source_doc[page_num + 1].rect, right_cell)
+            sheet.show_pdf_page(right_rect, source_doc, page_num + 1,
+                                keep_proportion=True)
+
+    return output_doc
+
+
 def translate_pdf(input_path: str, output_path: str) -> None:
     import os
     print(f"Opening: {input_path}", flush=True)
@@ -1236,8 +1342,12 @@ def translate_pdf(input_path: str, output_path: str) -> None:
 
         notify(f"{page_num + 1}/{total}ページ 翻訳完了")
 
+    print("Creating 2-up layout...", flush=True)
+    two_up_doc = create_two_up_document(output_doc)
+
     print(f"Saving: {output_path}", flush=True)
-    output_doc.save(output_path, garbage=4, deflate=True)
+    two_up_doc.save(output_path, garbage=4, deflate=True)
+    two_up_doc.close()
     output_doc.close()
     source_doc.close()
     stats = translator.stats
