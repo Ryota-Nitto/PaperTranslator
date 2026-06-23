@@ -104,7 +104,7 @@ run_translate_with_progress() {
 
     local dir_name="${input_path:h}"
     local base_name="${input_path:t:r}"
-    local output_path="$dir_name/${base_name}_translated.pdf"
+    local output_path="$dir_name/${base_name}_ja.pdf"
     local progress_file="$TMPDIR/paper-translator-progress-$$-$translated_count-$failed_count.txt"
     local total_pages="$(pdf_page_count "$input_path")"
     [[ -n "$total_pages" ]] || total_pages="..."

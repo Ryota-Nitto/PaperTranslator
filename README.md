@@ -42,7 +42,7 @@ python3 -m pip install -e ".[layout]"
 translate input.pdf
 ```
 
-- `input_translated.pdf` が自動生成されます。
+- `input_ja.pdf` が自動生成されます。
 - 出力先を指定したい場合は `translate input.pdf output.pdf` と実行します。
 
 開発用にインストールせず直接実行する場合:
@@ -64,7 +64,7 @@ python3 scripts/install_quick_action.py
 1. Finder で PDF ファイルを選択します。
 2. 右クリックして「クイックアクション」→「Paper Translator」を選びます。
 3. 実行中はメニューバーに `PDF n/N` の形式でページ進捗が表示されます。
-4. 同じフォルダに `*_translated.pdf` が作成され、完了後にプレビュー.appで開きます。
+4. 同じフォルダに `*_ja.pdf` が作成され、完了後にプレビュー.appで開きます。
 
 ログは `~/Library/Logs/PaperTranslator/quick-action.log` に保存されます。
 

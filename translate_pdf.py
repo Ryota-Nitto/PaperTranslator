@@ -1254,7 +1254,7 @@ def translate_pdf(input_path: str, output_path: str) -> None:
 
 def default_output_path(input_path: str) -> str:
     path = Path(input_path)
-    return str(path.with_name(f"{path.stem}_translated.pdf"))
+    return str(path.with_name(f"{path.stem}_ja.pdf"))
 
 
 def main(argv: list[str] | None = None) -> int:
