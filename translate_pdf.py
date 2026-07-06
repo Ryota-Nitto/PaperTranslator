@@ -29,6 +29,11 @@ _NETWORK_UNAVAILABLE_PATTERNS = (
     "nodename nor servname provided",
     "NameResolutionError",
 )
+# Preserve PyMuPDF's default dict flags; passing only whitespace/ligature flags
+# can make older PDFs decode text as replacement characters.
+_TEXT_DICT_FLAGS = getattr(fitz, "TEXTFLAGS_DICT", None)
+if _TEXT_DICT_FLAGS is not None:
+    _TEXT_DICT_FLAGS |= fitz.TEXT_PRESERVE_WHITESPACE | fitz.TEXT_PRESERVE_LIGATURES
 
 
 # ---------------------------------------------------------------------------
@@ -70,6 +75,12 @@ def load_fonts():
 
 def char_is_ascii(c: str) -> bool:
     return ord(c) < 128
+
+
+def get_page_text_dict(page: fitz.Page) -> dict:
+    if _TEXT_DICT_FLAGS is None:
+        return page.get_text("dict")
+    return page.get_text("dict", flags=_TEXT_DICT_FLAGS)
 
 
 def tokenize_mixed(text: str) -> list[tuple[str, bool]]:
@@ -902,10 +913,7 @@ def _scanned_block_to_paras(block: dict) -> list[dict]:
 
 
 def extract_scanned_paragraphs(src_page: fitz.Page) -> list[dict]:
-    text_dict = src_page.get_text(
-        "dict",
-        flags=fitz.TEXT_PRESERVE_WHITESPACE | fitz.TEXT_PRESERVE_LIGATURES,
-    )
+    text_dict = get_page_text_dict(src_page)
     page_rect = src_page.rect
     mid_x = (page_rect.x0 + page_rect.x1) / 2
     blocks: list[dict] = []
@@ -1218,10 +1226,7 @@ def create_translated_page(
                                         mincho, mincho_bold, sans, sans_bold)
         return
 
-    text_dict = src_page.get_text(
-        "dict",
-        flags=fitz.TEXT_PRESERVE_WHITESPACE | fitz.TEXT_PRESERVE_LIGATURES,
-    )
+    text_dict = get_page_text_dict(src_page)
     table_rects = get_table_rects(src_page)
     text_ops, table_ops = collect_text_ops(
         text_dict, src_page.parent, src_page.number, table_rects
@@ -1323,6 +1328,7 @@ def translate_pdf(input_path: str, output_path: str) -> None:
     print(f"Opening: {input_path}", flush=True)
     source_doc = fitz.open(input_path)
     output_doc = fitz.open()
+    output_doc.insert_pdf(source_doc)
     translator = TranslationService(source="en", target="ja")
     mincho, mincho_bold, sans, sans_bold = load_fonts()
 
@@ -1330,13 +1336,15 @@ def translate_pdf(input_path: str, output_path: str) -> None:
     print(f"Pages: {total}", flush=True)
     notify(f"開始: 全{total}ページ")
 
-    for page_num in range(total):
-        print(f"[{page_num + 1}/{total}] Copying original...", flush=True)
-        output_doc.insert_pdf(source_doc, from_page=page_num, to_page=page_num)
+    for page_num in reversed(range(total)):
+        output_doc.fullcopy_page(
+            page_num,
+            to=(page_num + 1 if page_num + 1 < total else -1),
+        )
 
+    for page_num in range(total):
         print(f"[{page_num + 1}/{total}] Translating...", flush=True)
-        output_doc.insert_pdf(source_doc, from_page=page_num, to_page=page_num)
-        trans_page = output_doc[-1]
+        trans_page = output_doc[page_num * 2 + 1]
         create_translated_page(trans_page, source_doc[page_num],
                                translator, mincho, mincho_bold, sans, sans_bold)
 
@@ -1345,8 +1353,22 @@ def translate_pdf(input_path: str, output_path: str) -> None:
     print("Creating 2-up layout...", flush=True)
     two_up_doc = create_two_up_document(output_doc)
 
+    print("Subsetting fonts...", flush=True)
+    try:
+        two_up_doc.subset_fonts()
+    except Exception as e:
+        print(f"  [warn] font subsetting failed: {e}", file=sys.stderr)
+
     print(f"Saving: {output_path}", flush=True)
-    two_up_doc.save(output_path, garbage=4, deflate=True)
+    two_up_doc.save(
+        output_path,
+        garbage=4,
+        deflate=True,
+        deflate_images=True,
+        deflate_fonts=True,
+        use_objstms=1,
+        compression_effort=9,
+    )
     two_up_doc.close()
     output_doc.close()
     source_doc.close()
