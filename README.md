@@ -4,7 +4,8 @@ Paper Translator は英語の PDF を日本語に翻訳し、レイアウトを�
 
 ## 概要
 
-- `translate_pdf.py` でローカル PDF の直接翻訳ができます。
+- macOS では、Finder の Automator クイックアクションから実行する方法を推奨します。
+- CLI からローカル PDF を直接翻訳することもできます。
 - 翻訳には `deep-translator` の Google Translate を利用します。
 - PDF 処理には `PyMuPDF` (`fitz`) を使用します。
 - `pymupdf-layout` / `pymupdf4llm` が入っている場合は、ページ領域と読み順の解析に PyMuPDF Layout を優先して使います。
@@ -15,18 +16,62 @@ Paper Translator は英語の PDF を日本語に翻訳し、レイアウトを�
 
 ## 必要条件
 
+- macOS（Automator クイックアクションを使う場合）
 - Python 3.8+
-- macOS では日本語フォント `ヒラギノ明朝 ProN` 系を利用します。
+- インターネット接続（翻訳時）
+- macOS の日本語フォント `ヒラギノ明朝 ProN` 系
 
-## インストール
+## 推奨: Automator クイックアクションで使う
+
+Finder で PDF を選び、右クリックメニューから翻訳できます。
+
+### 1. インストール
+
+リポジトリのルートで次を実行します。
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install -e .
+python3 scripts/install_quick_action.py
 ```
 
-PyMuPDF Layout によるページレイアウト解析を使う場合:
+これにより `~/Library/Services/Paper Translator.workflow` が作成されます。ワークフローはこのリポジトリ内のスクリプトを絶対パスで参照するため、インストール後にリポジトリを移動した場合は、同じコマンドを再実行してください。
+
+### 2. Finder から翻訳
+
+1. Finder で翻訳する PDF を選択します。複数の PDF もまとめて選択できます。
+2. 右クリックし、「クイックアクション」→「Paper Translator」を選びます。
+3. 実行中はメニューバーに `PDF n/N` 形式で進捗が表示されます。
+4. 元の PDF と同じフォルダに `元のファイル名_ja.pdf` が作成され、完了後にプレビュー.app で開きます。
+
+出力 PDF は、原文ページと日本語ページを横並びにした 2 ページ/枚レイアウトです。
+
+### 更新と再インストール
+
+リポジトリを更新した後は、依存関係とクイックアクションを再インストールします。
+
+```bash
+git pull
+source .venv/bin/activate
+python3 -m pip install -e .
+python3 scripts/install_quick_action.py
+```
+
+### ログとトラブルシューティング
+
+実行ログは `~/Library/Logs/PaperTranslator/quick-action.log` に保存されます。
+
+「Paper Translator」が Finder に表示されない場合は、次の順に確認してください。
+
+1. `python3 scripts/install_quick_action.py` を再実行する。
+2. `/System/Library/CoreServices/pbs -update` を実行し、macOS のサービス一覧を更新する。
+3. Finder を再起動するか、macOS に再ログインする。
+4. macOS の「システム設定」で、Finder のクイックアクションとして「Paper Translator」が有効になっているか確認する。
+
+## オプション: PyMuPDF Layout を使う
+
+PyMuPDF Layout によるページレイアウト解析を有効にする場合は、仮想環境内で次を実行します。
 
 ```bash
 python3 -m pip install -e ".[layout]"
@@ -34,11 +79,12 @@ python3 -m pip install -e ".[layout]"
 
 `pymupdf-layout` は Python 3.10+ が必要です。未インストールまたは実行時に利用できない場合は、通常の PyMuPDF テキストブロック解析に自動で戻ります。
 
-## 使い方
+## オプション: CLI で使う
 
-### CLI で翻訳
+仮想環境を有効にして翻訳を実行します。
 
 ```bash
+source .venv/bin/activate
 translate input.pdf
 ```
 
@@ -50,23 +96,6 @@ translate input.pdf
 ```bash
 python translate_pdf.py input.pdf
 ```
-
-### macOS クイックアクション
-
-Finder で PDF を選択し、右クリックメニューの「クイックアクション」から翻訳を実行できます。
-
-```bash
-python3 scripts/install_quick_action.py
-```
-
-インストール後:
-
-1. Finder で PDF ファイルを選択します。
-2. 右クリックして「クイックアクション」→「Paper Translator」を選びます。
-3. 実行中はメニューバーに `PDF n/N` の形式でページ進捗が表示されます。
-4. 同じフォルダに `*_ja.pdf` が作成され、完了後にプレビュー.appで開きます。
-
-ログは `~/Library/Logs/PaperTranslator/quick-action.log` に保存されます。
 
 ## 注意点
 
