@@ -1,7 +1,8 @@
 #!/bin/zsh
 set -u
 
-REPO_DIR="/Users/heilab/dev/PaperTranslator"
+SCRIPT_PATH="${0:A}"
+REPO_DIR="${SCRIPT_PATH:h:h}"
 TRANSLATE_BIN="$REPO_DIR/.venv/bin/translate"
 PYTHON_BIN="$REPO_DIR/.venv/bin/python"
 PROGRESS_APP="$REPO_DIR/scripts/paper-translator-progress-menubar"
