@@ -256,8 +256,18 @@ class TranslationStats:
 class TranslationService:
     """Small batching/caching wrapper around GoogleTranslator."""
 
+    # Google's unofficial translate endpoint intermittently rejects a
+    # fraction of requests ("No translation was found...") when hit with
+    # back-to-back calls and no delay. Retrying after a short backoff nearly
+    # always succeeds; a run of consecutive failures gets a longer cooldown
+    # so the whole document doesn't degrade into untranslated passthrough.
+    MAX_RETRIES = 3
+    RETRY_BASE_DELAY = 1.5
+    COOLDOWN_THRESHOLD = 4
+    COOLDOWN_SECONDS = 15.0
+
     def __init__(self, source: str = "en", target: str = "ja",
-                 throttle_seconds: float = 0.0, max_chars: int = 4200):
+                 throttle_seconds: float = 0.4, max_chars: int = 4200):
         self.source = source
         self.target = target
         self.throttle_seconds = throttle_seconds
@@ -266,6 +276,7 @@ class TranslationService:
         self.cache: dict[str, str] = {}
         self.stats = TranslationStats()
         self.network_unavailable = False
+        self.consecutive_errors = 0
 
     def _remember_error(self, exc: Exception, context: str) -> None:
         self.stats.errors += 1
@@ -278,6 +289,35 @@ class TranslationService:
         if self.throttle_seconds > 0:
             time.sleep(self.throttle_seconds)
 
+    def _call_translate(self, text: str) -> str:
+        """Call the underlying translator with retry+backoff.
+
+        Raises the last exception if every attempt fails.
+        """
+        last_exc: Exception | None = None
+        for attempt in range(self.MAX_RETRIES):
+            if attempt > 0:
+                time.sleep(self.RETRY_BASE_DELAY * (2 ** (attempt - 1)))
+            else:
+                self._throttle()
+            try:
+                result = self.translator.translate(text)
+                self.consecutive_errors = 0
+                return result
+            except Exception as e:
+                last_exc = e
+                self.consecutive_errors += 1
+                if self.consecutive_errors >= self.COOLDOWN_THRESHOLD:
+                    print(
+                        f"  [warn] {self.consecutive_errors} consecutive "
+                        f"translation errors, cooling down "
+                        f"{self.COOLDOWN_SECONDS:.0f}s...",
+                        file=sys.stderr,
+                    )
+                    time.sleep(self.COOLDOWN_SECONDS)
+                    self.consecutive_errors = 0
+        raise last_exc
+
     def translate_one(self, text: str) -> str:
         if not should_translate(text):
             self.stats.skipped += 1
@@ -289,9 +329,8 @@ class TranslationService:
             return text
 
         try:
-            result = self.translator.translate(text)
+            result = self._call_translate(text)
             self.stats.requests += 1
-            self._throttle()
             translated = result if result else text
             self.cache[text] = translated
             return translated
@@ -360,10 +399,9 @@ class TranslationService:
 
         combined = "\n".join(f"<<<PT{i}>>>\n{text}" for i, text in chunk)
         try:
-            translated = self.translator.translate(combined)
+            translated = self._call_translate(combined)
             self.stats.requests += 1
             self.stats.batch_requests += 1
-            self._throttle()
         except Exception as e:
             self._remember_error(e, "batch translation error")
             return None
