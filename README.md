@@ -6,7 +6,7 @@ Paper Translator は英語の PDF を日本語に翻訳し、レイアウトを�
 
 - macOS では、Finder の Automator クイックアクションから実行する方法を推奨します。
 - CLI からローカル PDF を直接翻訳することもできます。
-- 翻訳には `deep-translator` の Google Translate を利用します。
+- 翻訳には Google 翻訳を利用します。
 - PDF 処理には `PyMuPDF` (`fitz`) を使用します。
 - `pymupdf-layout` / `pymupdf4llm` が入っている場合は、ページ領域と読み順の解析に PyMuPDF Layout を優先して使います。
 
@@ -61,6 +61,7 @@ python3 scripts/install_quick_action.py
 ### ログとトラブルシューティング
 
 実行ログは `~/Library/Logs/PaperTranslator/quick-action.log` に保存されます。
+Google 翻訳に接続できない場合や日本語訳を描画できない場合は、エラーを通知します。既存の `_ja.pdf` はそのまま残ります。
 
 「Paper Translator」が Finder に表示されない場合は、次の順に確認してください。
 

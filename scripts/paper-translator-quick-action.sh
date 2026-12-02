@@ -3,8 +3,8 @@ set -u
 
 SCRIPT_PATH="${0:A}"
 REPO_DIR="${SCRIPT_PATH:h:h}"
-TRANSLATE_BIN="$REPO_DIR/.venv/bin/translate"
 PYTHON_BIN="$REPO_DIR/.venv/bin/python"
+TRANSLATOR="$REPO_DIR/translate_pdf.py"
 PROGRESS_APP="$REPO_DIR/scripts/paper-translator-progress-menubar"
 LOG_DIR="$HOME/Library/Logs/PaperTranslator"
 LOG_FILE="$LOG_DIR/quick-action.log"
@@ -12,7 +12,9 @@ LOG_FILE="$LOG_DIR/quick-action.log"
 mkdir -p "$LOG_DIR"
 
 notify() {
-  /usr/bin/osascript -e "display notification \"$1\" with title \"PDF翻訳\"" >/dev/null 2>&1 || true
+  /usr/bin/osascript -e 'on run argv' \
+    -e 'display notification (item 1 of argv) with title "PDF翻訳"' \
+    -e 'end run' "$1" >/dev/null 2>&1 || true
 }
 
 open_in_preview() {
@@ -62,8 +64,8 @@ run_translate_with_progress() {
 
   write_progress "RUNNING" "$current_page" "$total_pages" "$progress_file"
 
-  PYTHONUNBUFFERED=1 "$TRANSLATE_BIN" "$input_path" "$output_path" 2>&1 | while IFS= read -r line; do
-    print "$line"
+  "$PYTHON_BIN" -u "$TRANSLATOR" "$input_path" "$output_path" 2>&1 | while IFS= read -r line; do
+    print -r -- "$line"
 
     if [[ "$line" =~ '^Pages: ([0-9]+)' ]]; then
       total_pages="${match[1]}"
@@ -82,9 +84,9 @@ run_translate_with_progress() {
 {
   print "[$(timestamp)] Quick Action started"
 
-  if [[ ! -x "$TRANSLATE_BIN" ]]; then
-    notify "仮想環境の translate が見つかりません"
-    print "[$(timestamp)] ERROR: missing executable: $TRANSLATE_BIN"
+  if [[ ! -x "$PYTHON_BIN" || ! -f "$TRANSLATOR" ]]; then
+    notify "Paper Translator の Python またはスクリプトが見つかりません"
+    print "[$(timestamp)] ERROR: missing $PYTHON_BIN or $TRANSLATOR"
     exit 1
   fi
 
@@ -126,7 +128,7 @@ run_translate_with_progress() {
     else
       failed_count=$((failed_count + 1))
       write_progress "ERROR" "失敗" "失敗" "$progress_file"
-      notify "翻訳失敗: ${input_path:t}"
+      notify "翻訳失敗: ${input_path:t}。詳細は quick-action.log に記録しました。"
       print "[$(timestamp)] ERROR: translate failed: $input_path"
     fi
   done

@@ -5,8 +5,9 @@ from __future__ import annotations
 
 import os
 import plistlib
-import shutil
+import shlex
 import subprocess
+import tempfile
 from pathlib import Path
 
 
@@ -21,7 +22,7 @@ DOCUMENT_WFLOW = CONTENTS_DIR / "document.wflow"
 INFO_PLIST = CONTENTS_DIR / "Info.plist"
 
 
-COMMAND = f'"/bin/zsh" "{ACTION_SCRIPT}" "$@"'
+COMMAND = f'/bin/zsh {shlex.quote(str(ACTION_SCRIPT))} "$@"'
 
 
 def workflow_document() -> dict:
@@ -132,8 +133,8 @@ def info_plist() -> dict:
         "CFBundleIdentifier": "local.paper-translator.quick-action",
         "CFBundleName": "Paper Translator",
         "CFBundlePackageType": "BNDL",
-        "CFBundleShortVersionString": "1.0",
-        "CFBundleVersion": "1",
+        "CFBundleShortVersionString": "1.1",
+        "CFBundleVersion": "2",
         "NSServices": [
             {
                 "NSMenuItem": {"default": "Paper Translator"},
@@ -151,7 +152,10 @@ def main() -> int:
         raise SystemExit(f"Missing action script: {ACTION_SCRIPT}")
 
     os.chmod(ACTION_SCRIPT, 0o755)
-    if PROGRESS_SOURCE.exists():
+    if PROGRESS_SOURCE.exists() and (
+        not PROGRESS_APP.exists()
+        or PROGRESS_SOURCE.stat().st_mtime > PROGRESS_APP.stat().st_mtime
+    ):
         subprocess.run(
             [
                 "/usr/bin/swiftc",
@@ -165,14 +169,15 @@ def main() -> int:
         )
         os.chmod(PROGRESS_APP, 0o755)
 
-    if WORKFLOW_DIR.exists():
-        shutil.rmtree(WORKFLOW_DIR)
-
-    CONTENTS_DIR.mkdir(parents=True)
-    with DOCUMENT_WFLOW.open("wb") as f:
-        plistlib.dump(workflow_document(), f, sort_keys=False)
-    with INFO_PLIST.open("wb") as f:
-        plistlib.dump(info_plist(), f, sort_keys=False)
+    CONTENTS_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=CONTENTS_DIR) as stage:
+        for destination, data in [
+            (DOCUMENT_WFLOW, workflow_document()),
+            (INFO_PLIST, info_plist()),
+        ]:
+            staged = Path(stage) / destination.name
+            staged.write_bytes(plistlib.dumps(data, sort_keys=False))
+            staged.replace(destination)
 
     print(f"Installed: {WORKFLOW_DIR}")
     print("Use Finder: select PDF -> right click -> Quick Actions -> Paper Translator")

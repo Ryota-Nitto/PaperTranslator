@@ -9,7 +9,6 @@ description = "Translate English academic PDFs to Japanese while preserving layo
 readme = "README.md"
 requires-python = ">=3.8"
 dependencies = [
-    "deep-translator",
     "fonttools",
     "PyMuPDF",
 ]

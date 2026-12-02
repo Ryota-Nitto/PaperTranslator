@@ -8,13 +8,18 @@ Fonts: Hiragino Mincho (JP) + Helvetica (ASCII)
 """
 
 import io
+import json
+import os
 import sys
 import re
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import urlopen
 import fitz  # PyMuPDF
-from deep_translator import GoogleTranslator
 
 MINCHO_PATH = "/System/Library/Fonts/ヒラギノ明朝 ProN.ttc"
 
@@ -24,11 +29,8 @@ SKIP_PATTERN = re.compile(
 
 _LAYOUT_IMPORT_WARNED = False
 _LAYOUT_RUNTIME_WARNED = False
-_NETWORK_UNAVAILABLE_PATTERNS = (
-    "Failed to resolve",
-    "nodename nor servname provided",
-    "NameResolutionError",
-)
+_GOOGLE_TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single"
+_JAPANESE_TEXT = re.compile(r"[\u3041-\u30fa\u3400-\u9fff]")
 # Preserve PyMuPDF's default dict flags; passing only whitespace/ligature flags
 # can make older PDFs decode text as replacement characters.
 _TEXT_DICT_FLAGS = getattr(fitz, "TEXTFLAGS_DICT", None)
@@ -171,6 +173,7 @@ def fill_para_list(
     sans_bold: fitz.Font,
     fontsize: float,
     line_height_factor: float = 1.32,
+    background_rect: fitz.Rect | None = None,
 ) -> bool:
     """Render a list of formatted paragraphs into rect.
 
@@ -221,6 +224,8 @@ def fill_para_list(
             tw.append((x, y), token, font=font, fontsize=fontsize)
             x += w
 
+    if background_rect is not None:
+        page.draw_rect(background_rect, width=0, color=None, fill=(1, 1, 1))
     tw.write_text(page)
     return True
 
@@ -234,7 +239,7 @@ def should_translate(text: str) -> bool:
     if len(text) < 4:
         return False
     words = re.findall(r"[A-Za-z][A-Za-z'-]*", text)
-    if len(words) == 1 and len(words[0]) < 8:
+    if not words or (len(words) == 1 and len(words[0]) < 8):
         return False
     if SKIP_PATTERN.match(text):
         return False
@@ -253,194 +258,128 @@ class TranslationStats:
     errors: int = 0
 
 
-class TranslationService:
-    """Small batching/caching wrapper around GoogleTranslator."""
+class TranslationError(RuntimeError):
+    """The translation service did not produce a usable translation."""
 
-    # Google's unofficial translate endpoint intermittently rejects a
-    # fraction of requests ("No translation was found...") when hit with
-    # back-to-back calls and no delay. Retrying after a short backoff nearly
-    # always succeeds; a run of consecutive failures gets a longer cooldown
-    # so the whole document doesn't degrade into untranslated passthrough.
-    MAX_RETRIES = 3
-    RETRY_BASE_DELAY = 1.5
-    COOLDOWN_THRESHOLD = 4
-    COOLDOWN_SECONDS = 15.0
+
+class TranslationService:
+    """Translate paragraphs with Google Translate's structured response."""
 
     def __init__(self, source: str = "en", target: str = "ja",
-                 throttle_seconds: float = 0.4, max_chars: int = 4200):
+                 throttle_seconds: float = 0.25, max_chars: int = 4000):
         self.source = source
         self.target = target
         self.throttle_seconds = throttle_seconds
         self.max_chars = max_chars
-        self.translator = GoogleTranslator(source=source, target=target)
         self.cache: dict[str, str] = {}
         self.stats = TranslationStats()
-        self.network_unavailable = False
-        self.consecutive_errors = 0
+        self.next_request_at = 0.0
 
-    def _remember_error(self, exc: Exception, context: str) -> None:
-        self.stats.errors += 1
-        message = _compact_error_message(str(exc))
-        print(f"  [warn] {context}: {message}", file=sys.stderr)
-        if any(pattern in message for pattern in _NETWORK_UNAVAILABLE_PATTERNS):
-            self.network_unavailable = True
-
-    def _throttle(self) -> None:
-        if self.throttle_seconds > 0:
-            time.sleep(self.throttle_seconds)
-
-    def _call_translate(self, text: str) -> str:
-        """Call the underlying translator with retry+backoff.
-
-        Raises the last exception if every attempt fails.
-        """
-        last_exc: Exception | None = None
-        for attempt in range(self.MAX_RETRIES):
-            if attempt > 0:
-                time.sleep(self.RETRY_BASE_DELAY * (2 ** (attempt - 1)))
-            else:
-                self._throttle()
+    def _request(self, text: str) -> str:
+        url = _GOOGLE_TRANSLATE_URL + "?" + urlencode({
+            "client": "gtx", "sl": self.source, "tl": self.target, "dt": "t", "q": text,
+        })
+        for delay in (1, 3, None):
+            time.sleep(max(0.0, self.next_request_at - time.monotonic()))
             try:
-                result = self.translator.translate(text)
-                self.consecutive_errors = 0
-                return result
-            except Exception as e:
-                last_exc = e
-                self.consecutive_errors += 1
-                if self.consecutive_errors >= self.COOLDOWN_THRESHOLD:
-                    print(
-                        f"  [warn] {self.consecutive_errors} consecutive "
-                        f"translation errors, cooling down "
-                        f"{self.COOLDOWN_SECONDS:.0f}s...",
-                        file=sys.stderr,
-                    )
-                    time.sleep(self.COOLDOWN_SECONDS)
-                    self.consecutive_errors = 0
-        raise last_exc
+                with urlopen(url, timeout=20) as response:
+                    payload = json.load(response)
+                break
+            except HTTPError as exc:
+                status = exc.code
+                exc.close()
+                message = f"Google 翻訳が HTTP {status} を返しました"
+                if status not in {408, 429, 500, 502, 503, 504}:
+                    delay = None
+            except (URLError, OSError):
+                message = "Google 翻訳に接続できませんでした"
+            except ValueError:
+                raise TranslationError("Google 翻訳の応答を読み取れませんでした") from None
+            finally:
+                self.next_request_at = time.monotonic() + self.throttle_seconds
 
-    def translate_one(self, text: str) -> str:
-        if not should_translate(text):
-            self.stats.skipped += 1
-            return text
-        if text in self.cache:
-            self.stats.cache_hits += 1
-            return self.cache[text]
-        if self.network_unavailable:
-            return text
+            self.stats.errors += 1
+            if delay is None:
+                raise TranslationError(message) from None
+            print(f"  [warn] {message}。 {delay} 秒後に再試行します", file=sys.stderr)
+            time.sleep(delay)
 
         try:
-            result = self._call_translate(text)
-            self.stats.requests += 1
-            translated = result if result else text
-            self.cache[text] = translated
-            return translated
-        except Exception as e:
-            self._remember_error(e, "translation error")
-            return text
+            translated = "".join(segment[0] or "" for segment in payload[0]).strip()
+        except (IndexError, KeyError, TypeError):
+            raise TranslationError("Google 翻訳の応答形式が変わりました") from None
+        if not translated:
+            raise TranslationError("Google 翻訳から空の応答が返りました")
+        self.stats.requests += 1
+        return translated
+
+    def translate_one(self, text: str) -> str:
+        return self.translate_many([text])[0]
 
     def translate_many(self, texts: list[str]) -> list[str]:
         result = list(texts)
         pending: list[tuple[int, str]] = []
-        long_pending: list[tuple[int, str]] = []
-
         for i, text in enumerate(texts):
             if not should_translate(text):
                 self.stats.skipped += 1
             elif text in self.cache:
                 self.stats.cache_hits += 1
                 result[i] = self.cache[text]
-            elif len(text) > self.max_chars // 2:
-                long_pending.append((i, text))
             else:
                 pending.append((i, text))
 
-        if self.network_unavailable:
-            return result
-
         for chunk in self._chunks(pending):
-            translated = self._translate_chunk(chunk)
-            if translated is None:
-                for i, text in chunk:
-                    result[i] = self.translate_one(text)
-            else:
-                for i, text in chunk:
-                    value = translated.get(i, text)
-                    if _looks_untranslated(text, value):
-                        value = self.translate_one(text)
-                    self.cache[text] = value
-                    result[i] = value
-
-        for i, text in long_pending:
-            result[i] = self.translate_one(text)
+            translated = self._translate_chunk(chunk) if len(chunk) > 1 else {}
+            for i, text in chunk:
+                value = translated.get(i)
+                if not value or _looks_untranslated(text, value):
+                    value = self._translate_long_text(text)
+                self.cache[text] = result[i] = value
 
         return result
+
+    def _translate_long_text(self, text: str) -> str:
+        if len(text) <= self.max_chars:
+            return self._request(text)
+        from textwrap import wrap
+
+        parts = wrap(text, width=self.max_chars, break_on_hyphens=False)
+        return " ".join(self._request(part) for part in parts)
 
     def _chunks(self, items: list[tuple[int, str]]) -> list[list[tuple[int, str]]]:
         chunks: list[list[tuple[int, str]]] = []
         current: list[tuple[int, str]] = []
         current_len = 0
-        for item in items:
-            marker_len = len(f"\n<<<PT{item[0]}>>>\n")
-            item_len = marker_len + len(item[1])
+        for i, text in items:
+            item_len = len(f"<<<PT{i}>>>\n{text}\n")
             if current and current_len + item_len > self.max_chars:
                 chunks.append(current)
                 current = []
                 current_len = 0
-            current.append(item)
+            current.append((i, text))
             current_len += item_len
         if current:
             chunks.append(current)
         return chunks
 
-    def _translate_chunk(self, chunk: list[tuple[int, str]]) -> dict[int, str] | None:
-        if len(chunk) == 1:
-            i, text = chunk[0]
-            return {i: self.translate_one(text)}
-
+    def _translate_chunk(self, chunk: list[tuple[int, str]]) -> dict[int, str]:
         combined = "\n".join(f"<<<PT{i}>>>\n{text}" for i, text in chunk)
-        try:
-            translated = self._call_translate(combined)
-            self.stats.requests += 1
-            self.stats.batch_requests += 1
-        except Exception as e:
-            self._remember_error(e, "batch translation error")
-            return None
+        translated = self._request(combined)
+        self.stats.batch_requests += 1
+        matches = list(re.finditer(r"<<<PT(\d+)>>>", translated))
+        if [int(match.group(1)) for match in matches] != [i for i, _ in chunk]:
+            return {}
 
         parsed: dict[int, str] = {}
-        matches = list(re.finditer(r"<<<PT(\d+)>>>", translated or ""))
-        if len(matches) != len(chunk):
-            return None
-
         for n, match in enumerate(matches):
-            start = match.end()
             end = matches[n + 1].start() if n + 1 < len(matches) else len(translated)
-            parsed[int(match.group(1))] = translated[start:end].strip()
-
+            parsed[int(match.group(1))] = translated[match.end():end].strip()
         return parsed
 
 
-def translate_block(translator: GoogleTranslator | TranslationService, text: str) -> str:
-    """Translate text, preserving \\n paragraph breaks."""
-    if isinstance(translator, TranslationService):
-        return "\n".join(translator.translate_many(text.split("\n")))
-
-    paragraphs = text.split("\n")
-    translated = []
-    for para in paragraphs:
-        translated.append(_translate_para(translator, para))
-    return "\n".join(translated)
-
-
-def _compact_error_message(message: str, limit: int = 700) -> str:
-    caused_by = message.find(" (Caused by ")
-    if len(message) <= limit:
-        return message
-    if caused_by > 0:
-        head = message[:min(caused_by, limit // 2)].rstrip()
-        tail = message[caused_by:]
-        remaining = max(80, limit - len(head) - 4)
-        return head + " ... " + tail[-remaining:].lstrip()
-    return message[:limit].rstrip() + "..."
+def translate_block(translator: TranslationService, text: str) -> str:
+    """Translate text, preserving paragraph breaks."""
+    return "\n".join(translator.translate_many(text.split("\n")))
 
 
 def _looks_untranslated(source: str, translated: str) -> bool:
@@ -448,17 +387,6 @@ def _looks_untranslated(source: str, translated: str) -> bool:
         return False
     words = re.findall(r"[A-Za-z][A-Za-z'-]*", source)
     return len(words) >= 6
-
-
-def _translate_para(translator: GoogleTranslator, text: str) -> str:
-    if not should_translate(text):
-        return text
-    try:
-        result = translator.translate(text)
-        return result if result else text
-    except Exception as e:
-        print(f"  [warn] translation error: {e}", file=sys.stderr)
-        return text
 
 
 def get_block_text(block: dict) -> str:
@@ -672,10 +600,6 @@ def _is_running_header_or_footer(rect: fitz.Rect, page_rect: fitz.Rect,
     return text.strip().isdigit() and len(text.strip()) <= 3
 
 
-def _is_figure_or_table_caption(text: str) -> bool:
-    return bool(re.match(r"^\s*(figure|fig\.|table)\s+\d+", text, re.I))
-
-
 def _is_translatable_block(block: dict, page_rect: fitz.Rect,
                            image_rects: list[fitz.Rect]) -> bool:
     rect = fitz.Rect(block["bbox"])
@@ -683,8 +607,6 @@ def _is_translatable_block(block: dict, page_rect: fitz.Rect,
     if not text:
         return False
     if _is_running_header_or_footer(rect, page_rect, text):
-        return False
-    if _is_figure_or_table_caption(text):
         return False
     if _rect_overlaps_any(rect, image_rects):
         return False
@@ -1023,6 +945,7 @@ def fill_plain_columns(
         x = rect.x0
         y += line_height + para_gap
 
+    page.draw_rect(page.rect, width=0, color=None, fill=(1, 1, 1))
     tw.write_text(page)
     return True
 
@@ -1030,40 +953,36 @@ def fill_plain_columns(
 def render_scanned_translation_page(
     trans_page: fitz.Page,
     src_page: fitz.Page,
-    translator: GoogleTranslator | TranslationService,
+    translator: TranslationService,
     mincho: fitz.Font,
     mincho_bold: fitz.Font,
     sans: fitz.Font,
     sans_bold: fitz.Font,
-) -> None:
+) -> bool:
     plain_paras = extract_scanned_paragraphs(src_page)
 
     texts = [para["text"] for para in plain_paras]
-    translated = (
-        translator.translate_many(texts)
-        if isinstance(translator, TranslationService)
-        else _translate_paras_batch(translator, texts)
-    )
+    translated = translator.translate_many(texts)
+    if not any(new != old and _JAPANESE_TEXT.search(new) for old, new in zip(texts, translated)):
+        return False
     for para, text in zip(plain_paras, translated):
         para["text"] = text
 
-    trans_page.draw_rect(trans_page.rect, color=(1, 1, 1), fill=(1, 1, 1))
     margin_x = 48
     margin_y = 46
     rect = fitz.Rect(margin_x, margin_y, trans_page.rect.x1 - margin_x,
                      trans_page.rect.y1 - margin_y)
-    for size in [10.8, 10.0, 9.2, 8.4, 7.6, 6.9]:
+    for size in [10.8, 10.0, 9.2, 8.4, 7.6, 6.9, 6.3]:
         if fill_plain_columns(trans_page, rect, plain_paras,
                               mincho, mincho_bold, sans, sans_bold, size):
-            return
-    fill_plain_columns(trans_page, rect, plain_paras,
-                       mincho, mincho_bold, sans, sans_bold, 6.3)
+            return True
+    return False
 
 
 def translate_table_block(
     page: fitz.Page,
     block: dict,
-    translator: GoogleTranslator | TranslationService,
+    translator: TranslationService,
     mincho: fitz.Font,
     mincho_bold: fitz.Font,
     sans: fitz.Font,
@@ -1099,50 +1018,6 @@ def translate_table_block(
 
 
 # ---------------------------------------------------------------------------
-# Batch translation (reduces API calls per block)
-# ---------------------------------------------------------------------------
-
-_BATCH_SEP = "\n\n"
-
-
-def _translate_paras_batch(
-    translator: GoogleTranslator | TranslationService, para_texts: list[str]
-) -> list[str]:
-    """Translate multiple paragraph texts in a single API call when possible.
-
-    Falls back to individual calls if the batch is too long or the response
-    cannot be split back into the original number of paragraphs.
-    """
-    if isinstance(translator, TranslationService):
-        return translator.translate_many(para_texts)
-
-    needs = [should_translate(t) for t in para_texts]
-    if not any(needs):
-        return list(para_texts)
-
-    to_translate = [(i, t) for i, (t, n) in enumerate(zip(para_texts, needs)) if n]
-    result = list(para_texts)
-
-    combined = _BATCH_SEP.join(t for _, t in to_translate)
-    if len(combined) <= 4000 and len(to_translate) > 1:
-        try:
-            translated = translator.translate(combined)
-            time.sleep(0.05)
-            parts = [p for p in translated.split(_BATCH_SEP) if p.strip()]
-            if len(parts) == len(to_translate):
-                for (i, _), part in zip(to_translate, parts):
-                    result[i] = part.strip()
-                return result
-        except Exception as e:
-            print(f"  [warn] batch translation error: {e}", file=sys.stderr)
-
-    # Fallback: translate individually
-    for i, t in to_translate:
-        result[i] = _translate_para(translator, t)
-    return result
-
-
-# ---------------------------------------------------------------------------
 # Page creation
 # ---------------------------------------------------------------------------
 
@@ -1150,7 +1025,7 @@ def translate_text_block(
     page: fitz.Page,
     block: dict,
     block_rect: fitz.Rect,
-    translator: GoogleTranslator | TranslationService,
+    translator: TranslationService,
     mincho: fitz.Font,
     mincho_bold: fitz.Font,
     sans: fitz.Font,
@@ -1160,7 +1035,7 @@ def translate_text_block(
     if not paras:
         return
 
-    para_texts = _translate_paras_batch(translator, [p["text"] for p in paras])
+    para_texts = translator.translate_many([p["text"] for p in paras])
     translated_paras: list[dict] = []
     changed = False
     for para, t in zip(paras, para_texts):
@@ -1194,12 +1069,11 @@ def render_text_block(
     mincho_bold: fitz.Font,
     sans: fitz.Font,
     sans_bold: fitz.Font,
-) -> None:
+) -> bool:
     span = get_dominant_span(block)
     base_size = (span["size"] if span else 10.0) * 0.9
     text_rect = _expanded_text_rect(block_rect, page.rect)
 
-    page.draw_rect(block_rect, color=(1, 1, 1), fill=(1, 1, 1))
     for size, line_height in [
         (base_size, 1.30),
         (base_size * 0.92, 1.28),
@@ -1207,15 +1081,13 @@ def render_text_block(
         (base_size * 0.76, 1.22),
         (base_size * 0.68, 1.20),
         (base_size * 0.60, 1.18),
+        (base_size * 0.56, 1.15),
     ]:
         if fill_para_list(page, text_rect, translated_paras,
                           mincho, mincho_bold, sans, sans_bold,
-                          size, line_height):
-            break
-    else:
-        fill_para_list(page, text_rect, translated_paras,
-                       mincho, mincho_bold, sans, sans_bold,
-                       base_size * 0.56, 1.15)
+                          size, line_height, background_rect=block_rect):
+            return True
+    return False
 
 
 def collect_text_ops(
@@ -1252,17 +1124,16 @@ def collect_text_ops(
 def create_translated_page(
     trans_page: fitz.Page,
     src_page: fitz.Page,
-    translator: GoogleTranslator | TranslationService,
+    translator: TranslationService,
     mincho: fitz.Font,
     mincho_bold: fitz.Font,
     sans: fitz.Font,
     sans_bold: fitz.Font,
-) -> None:
+) -> bool:
     """Translate text on trans_page (an in-place copy of src_page)."""
     if is_scanned_page(src_page):
-        render_scanned_translation_page(trans_page, src_page, translator,
-                                        mincho, mincho_bold, sans, sans_bold)
-        return
+        return render_scanned_translation_page(trans_page, src_page, translator,
+                                               mincho, mincho_bold, sans, sans_bold)
 
     text_dict = get_page_text_dict(src_page)
     table_rects = get_table_rects(src_page)
@@ -1272,16 +1143,13 @@ def create_translated_page(
 
     all_texts: list[str] = []
     slots: list[tuple[dict, int]] = []
+    rendered = False
     for op in text_ops:
         for para_index, para in enumerate(op["paras"]):
             slots.append((op, para_index))
             all_texts.append(para["text"])
 
-    translated_texts = (
-        translator.translate_many(all_texts)
-        if isinstance(translator, TranslationService)
-        else _translate_paras_batch(translator, all_texts)
-    )
+    translated_texts = translator.translate_many(all_texts)
 
     for (op, para_index), translated in zip(slots, translated_texts):
         para = op["paras"][para_index]
@@ -1292,35 +1160,27 @@ def create_translated_page(
         changed = False
         for para in op["paras"]:
             translated = para.get("translated", para["text"])
-            changed = changed or translated != para["text"]
+            if translated != para["text"] and _JAPANESE_TEXT.search(translated):
+                changed = True
             translated_paras.append(
                 {"text": translated, "bold": para["bold"], "indent": para["indent"]}
             )
         if changed:
-            render_text_block(trans_page, op["block"], op["rect"], translated_paras,
-                              mincho, mincho_bold, sans, sans_bold)
+            if render_text_block(trans_page, op["block"], op["rect"], translated_paras,
+                                 mincho, mincho_bold, sans, sans_bold):
+                rendered = True
+            else:
+                print("  [warn] 訳文がテキスト領域に収まりませんでした", file=sys.stderr)
 
     # Tables and very dense grid-like regions are left untouched. Span-level
     # translation often makes narrow cells unreadable and costs many requests.
     _ = table_ops
+    return rendered
 
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-
-def notify(message: str) -> None:
-    """Send a macOS notification center message."""
-    try:
-        import subprocess
-        subprocess.run(
-            ["osascript", "-e",
-             f'display notification "{message}" with title "PDF翻訳"'],
-            check=False, capture_output=True,
-        )
-    except Exception:
-        pass
-
 
 def _fit_rect(src: fitz.Rect, dst: fitz.Rect) -> fitz.Rect:
     scale = min(dst.width / src.width, dst.height / src.height)
@@ -1362,64 +1222,64 @@ def create_two_up_document(source_doc: fitz.Document) -> fitz.Document:
 
 
 def translate_pdf(input_path: str, output_path: str) -> None:
-    import os
     print(f"Opening: {input_path}", flush=True)
-    source_doc = fitz.open(input_path)
-    output_doc = fitz.open()
-    output_doc.insert_pdf(source_doc)
-    translator = TranslationService(source="en", target="ja")
-    mincho, mincho_bold, sans, sans_bold = load_fonts()
+    translator = TranslationService()
+    fonts = load_fonts()
 
-    total = len(source_doc)
-    print(f"Pages: {total}", flush=True)
-    notify(f"開始: 全{total}ページ")
+    with fitz.open(input_path) as source_doc, fitz.open() as output_doc:
+        output_doc.insert_pdf(source_doc)
+        total = len(source_doc)
+        print(f"Pages: {total}", flush=True)
 
-    for page_num in reversed(range(total)):
-        output_doc.fullcopy_page(
-            page_num,
-            to=(page_num + 1 if page_num + 1 < total else -1),
-        )
+        for page_num in reversed(range(total)):
+            output_doc.fullcopy_page(
+                page_num,
+                to=(page_num + 1 if page_num + 1 < total else -1),
+            )
 
-    for page_num in range(total):
-        print(f"[{page_num + 1}/{total}] Translating...", flush=True)
-        trans_page = output_doc[page_num * 2 + 1]
-        create_translated_page(trans_page, source_doc[page_num],
-                               translator, mincho, mincho_bold, sans, sans_bold)
+        translated_pages = 0
+        for page_num in range(total):
+            print(f"[{page_num + 1}/{total}] Translating...", flush=True)
+            if create_translated_page(output_doc[page_num * 2 + 1], source_doc[page_num],
+                                      translator, *fonts):
+                translated_pages += 1
 
-        notify(f"{page_num + 1}/{total}ページ 翻訳完了")
+        if not translated_pages:
+            raise TranslationError("PDF に描画できた日本語訳がありません")
 
-    print("Creating 2-up layout...", flush=True)
-    two_up_doc = create_two_up_document(output_doc)
+        print("Creating 2-up layout...", flush=True)
+        with create_two_up_document(output_doc) as two_up_doc:
+            print("Subsetting fonts...", flush=True)
+            try:
+                two_up_doc.subset_fonts()
+            except Exception as e:
+                print(f"  [warn] font subsetting failed: {e}", file=sys.stderr)
 
-    print("Subsetting fonts...", flush=True)
-    try:
-        two_up_doc.subset_fonts()
-    except Exception as e:
-        print(f"  [warn] font subsetting failed: {e}", file=sys.stderr)
+            print(f"Saving: {output_path}", flush=True)
+            with tempfile.TemporaryDirectory(dir=Path(output_path).parent,
+                                             prefix=".paper-translator-") as temp_dir:
+                staged_pdf = Path(temp_dir) / "translation.pdf"
+                two_up_doc.save(
+                    staged_pdf,
+                    garbage=4,
+                    deflate=True,
+                    deflate_images=True,
+                    deflate_fonts=True,
+                    use_objstms=1,
+                    compression_effort=9,
+                )
+                os.replace(staged_pdf, output_path)
 
-    print(f"Saving: {output_path}", flush=True)
-    two_up_doc.save(
-        output_path,
-        garbage=4,
-        deflate=True,
-        deflate_images=True,
-        deflate_fonts=True,
-        use_objstms=1,
-        compression_effort=9,
-    )
-    two_up_doc.close()
-    output_doc.close()
-    source_doc.close()
     stats = translator.stats
     print(
         "Translation stats: "
+        f"translated_pages={translated_pages}/{total}, "
         f"requests={stats.requests}, batches={stats.batch_requests}, "
         f"cache_hits={stats.cache_hits}, skipped={stats.skipped}, "
         f"errors={stats.errors}",
         flush=True,
     )
     print("Done.", flush=True)
-    notify(f"完了: {os.path.basename(output_path)}")
 
 
 def default_output_path(input_path: str) -> str:
@@ -1449,7 +1309,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: input file not found: {input_path}", file=sys.stderr)
         return 2
 
-    translate_pdf(input_path, output_path)
+    try:
+        translate_pdf(input_path, output_path)
+    except TranslationError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
