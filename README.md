@@ -26,15 +26,38 @@ Paper Translator は英語の PDF を日本語に翻訳し、レイアウトを�
 
 ## Windows の PowerShell から使う
 
-Python をインストールし、リポジトリのルートで次を実行します。
+### 1. Python とソースコードを準備する
+
+Python 3.10 以上をインストールし、PowerShell で `py -3 --version` を実行してバージョンを確認します。
+
+ソースコードを Git で取得する場合は、次を実行します。
+
+```powershell
+git clone https://github.com/Ryota-Nitto/PaperTranslator.git
+Set-Location .\PaperTranslator
+```
+
+GitHub から ZIP をダウンロードした場合は、展開して `pyproject.toml` があるフォルダを PowerShell で開きます。
+
+### 2. 仮想環境を作成してインストールする
+
+`pyproject.toml` があるフォルダで次を実行します。
 
 ```powershell
 py -3 -m venv .venv
 & ".\.venv\Scripts\python.exe" -m pip install -e .
-& ".\.venv\Scripts\translate.exe" ".\input.pdf"
 ```
 
-`".\input.pdf"` を翻訳したい PDF のパスに置き換えてください。元の PDF と同じフォルダに `元のファイル名_ja.pdf` が作成され、原文と日本語訳が横並びに表示されます。
+`py` が見つからない場合は、`python --version` で Python 3.10 以上であることを確認し、仮想環境を作るコマンドを `python -m venv .venv` に置き換えてください。以降は仮想環境内の実行ファイルを直接使います。
+
+### 3. PDF を翻訳する
+
+```powershell
+& ".\.venv\Scripts\translate.exe" --help
+& ".\.venv\Scripts\translate.exe" "C:\Users\YourName\Documents\input.pdf"
+```
+
+`--help` でインストールを確認できます。2 行目のパスを翻訳したい PDF のパスに置き換えてください。元の PDF と同じフォルダに `元のファイル名_ja.pdf` が作成され、原文と日本語訳が横並びに表示されます。
 
 ## macOS の Automator クイックアクションから使う
 
@@ -91,7 +114,7 @@ Google 翻訳に接続できない場合や日本語訳を描画できない場�
 
 ### Windows
 
-[PowerShell の手順](#windows-の-powershell-から使う)の最初の 2 コマンドで仮想環境と CLI をセットアップし、次を実行します。
+[PowerShell のセットアップ](#2-仮想環境を作成してインストールする)を済ませ、同じフォルダで次を実行します。
 
 ```powershell
 $extensions = Join-Path $HOME ".vscode\extensions"
