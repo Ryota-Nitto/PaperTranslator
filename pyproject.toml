@@ -7,7 +7,7 @@ name = "paper-translator"
 version = "0.1.0"
 description = "Translate English academic PDFs to Japanese while preserving layout."
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 dependencies = [
     "fonttools",
     "PyMuPDF",
@@ -15,8 +15,8 @@ dependencies = [
 
 [project.optional-dependencies]
 layout = [
-    "pymupdf4llm; python_version >= '3.10'",
-    "pymupdf-layout; python_version >= '3.10'",
+    "pymupdf4llm",
+    "pymupdf-layout",
 ]
 
 [project.scripts]

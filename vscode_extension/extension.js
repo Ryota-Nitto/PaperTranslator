@@ -6,7 +6,10 @@ const vscode = require('vscode');
 
 function translatePdf(executable, inputPath, output) {
   return new Promise((resolve, reject) => {
-    const child = spawn(executable, [inputPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(executable, [inputPath], {
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
     for (const stream of [child.stdout, child.stderr]) {
       stream.setEncoding('utf8');
       stream.on('data', (chunk) => output.append(chunk));
@@ -24,7 +27,9 @@ function translatePdf(executable, inputPath, output) {
 
 function activate(context) {
   const repoDir = path.dirname(realpathSync(context.extensionPath));
-  const executable = path.join(repoDir, '.venv', 'bin', 'translate');
+  const executable = process.platform === 'win32'
+    ? path.join(repoDir, '.venv', 'Scripts', 'translate.exe')
+    : path.join(repoDir, '.venv', 'bin', 'translate');
   const output = vscode.window.createOutputChannel('Paper Translator');
   let running = false;
 

@@ -4,7 +4,7 @@ PDF Academic Paper Translator
 Translates English PDF to Japanese, preserving layout.
 Output: English and Japanese pages side by side.
 Translation: Google Translate (no Claude API)
-Fonts: Hiragino Mincho (JP) + Helvetica (ASCII)
+Fonts: Hiragino Mincho or PyMuPDF's built-in Japanese font (JP), Helvetica (ASCII)
 """
 
 import io
@@ -65,8 +65,12 @@ def _load_mincho_bold() -> fitz.Font:
 
 
 def load_fonts():
-    mincho = fitz.Font(fontfile=MINCHO_PATH)
-    mincho_bold = _load_mincho_bold()
+    if sys.platform == "darwin" and Path(MINCHO_PATH).is_file():
+        mincho = fitz.Font(fontfile=MINCHO_PATH)
+        mincho_bold = _load_mincho_bold()
+    else:
+        mincho = fitz.Font("japan")
+        mincho_bold = mincho
     sans = fitz.Font("helv")
     try:
         sans_bold = fitz.Font("hebo")

@@ -5,6 +5,7 @@ Paper Translator は英語の PDF を日本語に翻訳し、レイアウトを�
 ## 概要
 
 - macOS では、Finder の Automator クイックアクションから実行する方法を推奨します。
+- Windows では、PowerShell または VS Code から実行できます。
 - VS Code のエクスプローラーでも、PDF の右クリックメニューから翻訳できます。
 - CLI からローカル PDF を直接翻訳することもできます。
 - 翻訳には Google 翻訳を利用します。
@@ -18,11 +19,24 @@ Paper Translator は英語の PDF を日本語に翻訳し、レイアウトを�
 ## 必要条件
 
 - macOS（Automator クイックアクションを使う場合）
-- Python 3.8+
+- Python 3.10+
 - インターネット接続（翻訳時）
-- macOS の日本語フォント `ヒラギノ明朝 ProN` 系
 
-## 推奨: Automator クイックアクションで使う
+日本語の描画には、macOS で利用できる場合はヒラギノ明朝 ProN を使い、Windows では PyMuPDF 内蔵の日本語フォントを使います。フォントの追加インストールは不要です。
+
+## Windows の PowerShell から使う
+
+Python をインストールし、リポジトリのルートで次を実行します。
+
+```powershell
+py -3 -m venv .venv
+& ".\.venv\Scripts\python.exe" -m pip install -e .
+& ".\.venv\Scripts\translate.exe" ".\input.pdf"
+```
+
+`".\input.pdf"` を翻訳したい PDF のパスに置き換えてください。元の PDF と同じフォルダに `元のファイル名_ja.pdf` が作成され、原文と日本語訳が横並びに表示されます。
+
+## macOS の Automator クイックアクションから使う
 
 Finder で PDF を選び、右クリックメニューから翻訳できます。
 
@@ -73,7 +87,22 @@ Google 翻訳に接続できない場合や日本語訳を描画できない場�
 
 ## VS Code のエクスプローラーから使う
 
-デスクトップ版 VS Code 1.74 以降で、ローカルの PDF を翻訳できます。リポジトリのルートで次を実行します。仮想環境をセットアップ済みの場合は、`mkdir` から実行してください。
+デスクトップ版 VS Code 1.74 以降で、ローカルの PDF を翻訳できます。リポジトリのルートでセットアップします。
+
+### Windows
+
+[PowerShell の手順](#windows-の-powershell-から使う)の最初の 2 コマンドで仮想環境と CLI をセットアップし、次を実行します。
+
+```powershell
+$extensions = Join-Path $HOME ".vscode\extensions"
+$target = (Resolve-Path -LiteralPath ".\vscode_extension").Path
+New-Item -ItemType Directory -Force -Path $extensions | Out-Null
+New-Item -ItemType Junction -Path (Join-Path $extensions "ryota-nitto.paper-translator-0.1.0") -Target $target
+```
+
+### macOS
+
+仮想環境をセットアップ済みの場合は、`mkdir` から実行してください。
 
 ```bash
 python3 -m venv .venv
@@ -82,9 +111,11 @@ mkdir -p "$HOME/.vscode/extensions"
 ln -s "$PWD/vscode_extension" "$HOME/.vscode/extensions/ryota-nitto.paper-translator-0.1.0"
 ```
 
+### 翻訳を実行する
+
 VS Code で `Developer: Reload Window` を実行し、エクスプローラーで PDF を右クリックして「PDF を日本語に翻訳」を選びます。複数の PDF を選択すると順番に翻訳し、各 PDF と同じフォルダに `_ja.pdf` を保存します。翻訳ログは「出力」パネルの `Paper Translator` チャンネルで確認できます。
 
-リポジトリを移動した場合は、新しい場所を指すようにシンボリックリンクを作り直してください。
+リポジトリを移動した場合は、新しい場所を指すようにジャンクションまたはシンボリックリンクを作り直してください。
 
 ## オプション: PyMuPDF Layout を使う
 
@@ -98,7 +129,7 @@ python3 -m pip install -e ".[layout]"
 
 ## オプション: CLI で使う
 
-仮想環境を有効にして翻訳を実行します。
+macOS では仮想環境を有効にして翻訳を実行します。Windows の実行方法は[PowerShell の手順](#windows-の-powershell-から使う)を参照してください。
 
 ```bash
 source .venv/bin/activate
@@ -116,7 +147,6 @@ python translate_pdf.py input.pdf
 
 ## 注意点
 
-- `translate_pdf.py` は日本語フォントを明示的に指定しており、macOS 環境向けのパスを前提としています。
 - PyMuPDF Layout は独自ライセンスのパッケージです。利用条件を確認したうえで `.[layout]` extra を入れてください。
 - 大きな PDF や長いページは翻訳に時間がかかる場合があります。
 - 既存のレイアウトや表、数式などは完全には再現できない場合があります。
