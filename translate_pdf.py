@@ -115,59 +115,7 @@ def tokenize_mixed(text: str) -> list[tuple[str, bool]]:
     return tokens
 
 
-def fill_textbox_mixed(
-    page: fitz.Page,
-    rect: fitz.Rect,
-    text: str,
-    mincho: fitz.Font,
-    sans: fitz.Font,
-    fontsize: float,
-    line_height_factor: float = 1.32,
-) -> bool:
-    """Render mixed JP/ASCII text into rect with per-character font selection.
-
-    \\n in text is treated as a paragraph break (moves to next line).
-    Returns True if all text fit, False if clipped.
-    """
-    line_height = fontsize * line_height_factor
-
-    tw = fitz.TextWriter(page.rect)
-    x = rect.x0
-    y = rect.y0 + fontsize  # baseline of first line
-
-    for pi, para in enumerate(text.split("\n")):
-        if pi > 0:
-            x = rect.x0
-            y += line_height
-            if y > rect.y1:
-                return False
-
-        for token, is_ascii in tokenize_mixed(para):
-            font = sans if is_ascii else mincho
-            w = font.text_length(token, fontsize)
-
-            if x + w > rect.x1 and x > rect.x0:
-                x = rect.x0
-                y += line_height
-                if y > rect.y1:
-                    return False
-                if is_ascii and token.startswith(" "):
-                    token = token.lstrip(" ")
-                    if not token:
-                        continue
-                    w = font.text_length(token, fontsize)
-
-            if y > rect.y1:
-                return False
-
-            tw.append((x, y), token, font=font, fontsize=fontsize)
-            x += w
-
-    tw.write_text(page)
-    return True
-
-
-def fill_para_list(
+def fit_translated_text(
     page: fitz.Page,
     rect: fitz.Rect,
     paras: list[dict],
@@ -175,65 +123,88 @@ def fill_para_list(
     mincho_bold: fitz.Font,
     sans: fitz.Font,
     sans_bold: fitz.Font,
-    fontsize: float,
-    line_height_factor: float = 1.32,
-    background_rect: fitz.Rect | None = None,
-    *,
-    require_width_fit: bool = False,
-) -> bool:
-    """Render a list of formatted paragraphs into rect.
+    preferred_size: float,
+    minimum_size: float,
+    line_height_factor: float,
+    paragraph_gap_factor: float = 0.0,
+) -> fitz.TextWriter | None:
+    """Prepare the text at the largest fitting size without painting the page."""
+    rect = rect & page.rect
+    # Leave room for glyphs with small horizontal overhangs.
+    rect = fitz.Rect(rect.x0 + 0.5, rect.y0, rect.x1 - 0.5, rect.y1)
+    if rect.is_empty:
+        return None
 
-    Each para dict: {"text": str, "bold": bool, "indent": bool}
-    Indented paragraphs get a leading full-width space (Japanese 字下げ).
-    Bold paragraphs use heavy font variants.
-    Returns True if all text fit, False if clipped.
-    """
-    line_height = fontsize * line_height_factor
-    tw = fitz.TextWriter(page.rect)
-    x = rect.x0
-    y = rect.y0 + fontsize
+    paragraphs = []
+    fonts = set()
+    for para in paras:
+        jp, ascii_font = (mincho_bold, sans_bold) if para["bold"] else (mincho, sans)
+        text = para["text"].replace("\r\n", "\n").replace("\r", "\n")
+        for i, line in enumerate(text.split("\n")):
+            if i == 0 and para["indent"]:
+                line = "　" + line
+            runs = []
+            for token, is_ascii in tokenize_mixed(line.replace("\t", " ")):
+                font = ascii_font if is_ascii else jp
+                word = token.rstrip(" ")
+                width = font.text_length(word, 1)
+                advance = font.text_length(token, 1) if word != token else width
+                runs.append((word, font, width, advance))
+                if word:
+                    fonts.add(font)
+            paragraphs.append((runs, paragraph_gap_factor if i == 0 else 0.0))
 
-    for pi, para in enumerate(paras):
-        if pi > 0:
+    if not fonts:
+        return None
+    ascender = max(font.ascender for font in fonts)
+    descender = max(-font.descender for font in fonts)
+    line_height = max(line_height_factor, ascender + descender)
+
+    def layout(size):
+        positions = []
+        y = rect.y0 + ascender * size
+        bottom = rect.y1 - descender * size
+        for i, (runs, gap) in enumerate(paragraphs):
             x = rect.x0
-            y += line_height
-            if y > rect.y1:
-                return False
+            if i:
+                y += (line_height + gap) * size
+            for word, font, width, advance in runs:
+                if not word:
+                    if x > rect.x0:
+                        x += advance * size
+                    continue
 
-        font_jp = mincho_bold if para["bold"] else mincho
-        font_asc = sans_bold if para["bold"] else sans
+                width *= size
+                if x + width > rect.x1:
+                    x = rect.x0
+                    y += line_height * size
+                if width > rect.width or y > bottom:
+                    return None
+                positions.append((x, y, word, font))
+                x += advance * size
+        return positions
 
-        # Japanese first-line indent (字下げ) when original was indented
-        if para["indent"]:
-            em = "　"  # U+3000 IDEOGRAPHIC SPACE
-            tw.append((x, y), em, font=font_jp, fontsize=fontsize)
-            x += font_jp.text_length(em, fontsize)
+    size = preferred_size
+    positions = layout(size)
+    if positions is None:
+        size = minimum_size
+        positions = layout(size)
+        if positions is None:
+            return None
 
-        for token, is_ascii in tokenize_mixed(para["text"]):
-            font = font_asc if is_ascii else font_jp
-            w = font.text_length(token, fontsize)
+        upper = preferred_size
+        while upper - size > 0.05:
+            candidate = (size + upper) / 2
+            trial = layout(candidate)
+            if trial is None:
+                upper = candidate
+            else:
+                size, positions = candidate, trial
 
-            if x + w > rect.x1 and x > rect.x0:
-                x = rect.x0
-                y += line_height
-                if y > rect.y1:
-                    return False
-                if is_ascii and token.startswith(" "):
-                    token = token.lstrip(" ")
-                    if not token:
-                        continue
-                    w = font.text_length(token, fontsize)
-
-            if y > rect.y1 or (require_width_fit and x + w > rect.x1):
-                return False
-
-            tw.append((x, y), token, font=font, fontsize=fontsize)
-            x += w
-
-    if background_rect is not None:
-        page.draw_rect(background_rect, width=0, color=None, fill=(1, 1, 1))
-    tw.write_text(page)
-    return True
+    writer = fitz.TextWriter(page.rect)
+    for x, y, word, font in positions:
+        writer.append((x, y), word, font=font, fontsize=size)
+    return writer
 
 
 # ---------------------------------------------------------------------------
@@ -918,56 +889,6 @@ def extract_scanned_paragraphs(src_page: fitz.Page) -> list[dict]:
     return paras
 
 
-def fill_plain_columns(
-    page: fitz.Page,
-    rect: fitz.Rect,
-    paras: list[dict],
-    mincho: fitz.Font,
-    mincho_bold: fitz.Font,
-    sans: fitz.Font,
-    sans_bold: fitz.Font,
-    fontsize: float,
-    *,
-    require_width_fit: bool = False,
-) -> bool:
-    line_height = fontsize * 1.42
-    para_gap = fontsize * 0.82
-    tw = fitz.TextWriter(page.rect)
-    x = rect.x0
-    y = rect.y0 + fontsize
-
-    for para in paras:
-        font_jp = mincho_bold if para["bold"] else mincho
-        font_asc = sans_bold if para["bold"] else sans
-        if y > rect.y1:
-            return False
-
-        for token, is_ascii in tokenize_mixed(para["text"]):
-            font = font_asc if is_ascii else font_jp
-            w = font.text_length(token, fontsize)
-            if x + w > rect.x1 and x > rect.x0:
-                x = rect.x0
-                y += line_height
-                if y > rect.y1:
-                    return False
-                if is_ascii and token.startswith(" "):
-                    token = token.lstrip(" ")
-                    if not token:
-                        continue
-                    w = font.text_length(token, fontsize)
-            if require_width_fit and x + w > rect.x1:
-                return False
-            tw.append((x, y), token, font=font, fontsize=fontsize)
-            x += w
-
-        x = rect.x0
-        y += line_height + para_gap
-
-    page.draw_rect(page.rect, width=0, color=None, fill=(1, 1, 1))
-    tw.write_text(page)
-    return True
-
-
 def render_scanned_translation_page(
     trans_page: fitz.Page,
     src_page: fitz.Page,
@@ -990,13 +911,16 @@ def render_scanned_translation_page(
     margin_y = 46
     rect = fitz.Rect(margin_x, margin_y, trans_page.rect.x1 - margin_x,
                      trans_page.rect.y1 - margin_y)
-    preferred_size = 12.0
-    for size in [preferred_size, 10.8, 10.0, 9.2, 8.4, 7.6, 6.9, 6.3]:
-        if fill_plain_columns(trans_page, rect, plain_paras,
-                              mincho, mincho_bold, sans, sans_bold, size,
-                              require_width_fit=size == preferred_size):
-            return True
-    return False
+    writer = fit_translated_text(
+        trans_page, rect, plain_paras, mincho, mincho_bold, sans, sans_bold,
+        preferred_size=12.0, minimum_size=6.3, line_height_factor=1.42,
+        paragraph_gap_factor=0.82,
+    )
+    if writer is None:
+        return False
+    trans_page.draw_rect(trans_page.rect, width=0, color=None, fill=(1, 1, 1))
+    writer.write_text(trans_page)
+    return True
 
 
 def translate_table_block(
@@ -1019,22 +943,20 @@ def translate_table_block(
             translated = translate_block(translator, text.strip())
             if translated == text.strip():
                 continue  # number / formula – leave original untouched
-            is_bold = (span.get("flags", 0) & 16) or "bold" in span.get("font", "").lower()
-            font_jp = mincho_bold if is_bold else mincho
-            font_asc = sans_bold if is_bold else sans
+            is_bold = bool(span.get("flags", 0) & 16) or "bold" in span.get("font", "").lower()
             span_rect = fitz.Rect(span["bbox"])
-            page.draw_rect(span_rect, color=(1, 1, 1), fill=(1, 1, 1))
-            x1 = fitz.Rect(spans[i + 1]["bbox"]).x0 if i + 1 < len(spans) else line_rect.x1
-            text_rect = fitz.Rect(span_rect.x0, line_rect.y0, x1, line_rect.y1)
-            if text_rect.is_empty or text_rect.width <= 2:
-                text_rect = fitz.Rect(span_rect.x0, line_rect.y0, line_rect.x1, line_rect.y1)
-            fontsize = span["size"] * 0.88
-            for size in [fontsize, fontsize * 0.9, fontsize * 0.8,
-                         fontsize * 0.7, fontsize * 0.6]:
-                if fill_textbox_mixed(page, text_rect, translated, font_jp, font_asc, size):
-                    break
-            else:
-                fill_textbox_mixed(page, text_rect, translated, font_jp, font_asc, fontsize * 0.6)
+            next_x = spans[i + 1]["bbox"][0] if i + 1 < len(spans) else line_rect.x1
+            text_rect = fitz.Rect(span_rect.x0, line_rect.y0, next_x, line_rect.y1)
+            preferred_size = span["size"] * 0.88
+            writer = fit_translated_text(
+                page, text_rect, [{"text": translated, "bold": is_bold, "indent": False}],
+                mincho, mincho_bold, sans, sans_bold,
+                preferred_size=preferred_size, minimum_size=preferred_size * 0.6,
+                line_height_factor=1.32,
+            )
+            if writer is not None:
+                page.draw_rect(span_rect, width=0, color=None, fill=(1, 1, 1))
+                writer.write_text(page)
 
 
 # ---------------------------------------------------------------------------
@@ -1067,50 +989,50 @@ def translate_text_block(
     if not changed:
         return
 
-    render_text_block(page, block, block_rect, translated_paras,
-                      mincho, mincho_bold, sans, sans_bold)
+    writer = fit_text_block(page, block, block_rect, translated_paras,
+                            mincho, mincho_bold, sans, sans_bold)
+    if writer is not None:
+        page.draw_rect(block_rect, width=0, color=None, fill=(1, 1, 1))
+        writer.write_text(page)
 
 
-def _expanded_text_rect(rect: fitz.Rect, page_rect: fitz.Rect) -> fitz.Rect:
-    expanded = fitz.Rect(rect)
-    expanded.x0 = max(page_rect.x0 + 2, expanded.x0 - 1.0)
-    expanded.x1 = min(page_rect.x1 - 2, expanded.x1 + 1.5)
-    expanded.y0 = max(page_rect.y0 + 2, expanded.y0 - 1.0)
-    expanded.y1 = min(page_rect.y1 - 2, expanded.y1 + 2.0)
-    return expanded
-
-
-def render_text_block(
+def fit_text_block(
     page: fitz.Page,
     block: dict,
-    block_rect: fitz.Rect,
+    text_rect: fitz.Rect,
     translated_paras: list[dict],
     mincho: fitz.Font,
     mincho_bold: fitz.Font,
     sans: fitz.Font,
     sans_bold: fitz.Font,
-) -> bool:
+) -> fitz.TextWriter | None:
     span = get_dominant_span(block)
     preferred_size = span["size"] if span else 10.0
-    base_size = preferred_size * 0.9
-    text_rect = _expanded_text_rect(block_rect, page.rect)
+    return fit_translated_text(
+        page, text_rect, translated_paras, mincho, mincho_bold, sans, sans_bold,
+        preferred_size=preferred_size, minimum_size=preferred_size * 0.9 * 0.56,
+        line_height_factor=1.30,
+    )
 
-    for size, line_height in [
-        (preferred_size, 1.30),
-        (base_size, 1.30),
-        (base_size * 0.92, 1.28),
-        (base_size * 0.84, 1.25),
-        (base_size * 0.76, 1.22),
-        (base_size * 0.68, 1.20),
-        (base_size * 0.60, 1.18),
-        (base_size * 0.56, 1.15),
-    ]:
-        if fill_para_list(page, text_rect, translated_paras,
-                          mincho, mincho_bold, sans, sans_bold,
-                          size, line_height, background_rect=block_rect,
-                          require_width_fit=size == preferred_size):
-            return True
-    return False
+
+def separate_adjacent_text_rects(rects: list[fitz.Rect]) -> list[fitz.Rect]:
+    """Reserve separate space for neighboring blocks with overlapping line boxes."""
+    fitted = [fitz.Rect(rect) for rect in rects]
+    order = sorted(range(len(rects)), key=lambda i: rects[i].y0)
+    for rank, upper_index in enumerate(order):
+        upper = rects[upper_index]
+        for lower_index in order[rank + 1:]:
+            lower = rects[lower_index]
+            if lower.y0 >= upper.y1:
+                break
+            overlap = upper & lower
+            if (overlap.is_empty or lower.y0 == upper.y0 or lower.y1 <= upper.y1
+                    or overlap.height > min(upper.height, lower.height) * 0.4):
+                continue
+            boundary = (upper.y1 + lower.y0) / 2
+            fitted[upper_index].y1 = min(fitted[upper_index].y1, boundary)
+            fitted[lower_index].y0 = max(fitted[lower_index].y0, boundary)
+    return fitted
 
 
 def collect_text_ops(
@@ -1166,7 +1088,7 @@ def create_translated_page(
 
     all_texts: list[str] = []
     slots: list[tuple[dict, int]] = []
-    rendered = False
+    fitted_blocks = []
     for op in text_ops:
         for para_index, para in enumerate(op["paras"]):
             slots.append((op, para_index))
@@ -1178,7 +1100,8 @@ def create_translated_page(
         para = op["paras"][para_index]
         para["translated"] = translated
 
-    for op in text_ops:
+    placement_rects = separate_adjacent_text_rects([op["rect"] for op in text_ops])
+    for op, text_rect in zip(text_ops, placement_rects):
         translated_paras = []
         changed = False
         for para in op["paras"]:
@@ -1189,16 +1112,24 @@ def create_translated_page(
                 {"text": translated, "bold": para["bold"], "indent": para["indent"]}
             )
         if changed:
-            if render_text_block(trans_page, op["block"], op["rect"], translated_paras,
-                                 mincho, mincho_bold, sans, sans_bold):
-                rendered = True
-            else:
+            writer = fit_text_block(trans_page, op["block"], text_rect, translated_paras,
+                                    mincho, mincho_bold, sans, sans_bold)
+            if writer is None:
                 print("  [warn] 訳文がテキスト領域に収まりませんでした", file=sys.stderr)
+            else:
+                fitted_blocks.append((op["rect"], writer))
+
+    # Paint every mask first so overlapping English line boxes cannot cover a
+    # neighboring Japanese block.
+    for rect, _ in fitted_blocks:
+        trans_page.draw_rect(rect, width=0, color=None, fill=(1, 1, 1))
+    for _, writer in fitted_blocks:
+        writer.write_text(trans_page)
 
     # Tables and very dense grid-like regions are left untouched. Span-level
     # translation often makes narrow cells unreadable and costs many requests.
     _ = table_ops
-    return rendered
+    return bool(fitted_blocks)
 
 
 # ---------------------------------------------------------------------------
