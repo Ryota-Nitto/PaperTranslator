@@ -5,6 +5,7 @@ Paper Translator は英語の PDF を日本語に翻訳し、レイアウトを�
 ## 概要
 
 - macOS では、Finder の Automator クイックアクションから実行する方法を推奨します。
+- VS Code のエクスプローラーでも、PDF の右クリックメニューから翻訳できます。
 - CLI からローカル PDF を直接翻訳することもできます。
 - 翻訳には Google 翻訳を利用します。
 - PDF 処理には `PyMuPDF` (`fitz`) を使用します。
@@ -69,6 +70,21 @@ Google 翻訳に接続できない場合や日本語訳を描画できない場�
 2. `/System/Library/CoreServices/pbs -update` を実行し、macOS のサービス一覧を更新する。
 3. Finder を再起動するか、macOS に再ログインする。
 4. macOS の「システム設定」で、Finder のクイックアクションとして「Paper Translator」が有効になっているか確認する。
+
+## VS Code のエクスプローラーから使う
+
+デスクトップ版 VS Code 1.74 以降で、ローカルの PDF を翻訳できます。リポジトリのルートで次を実行します。仮想環境をセットアップ済みの場合は、`mkdir` から実行してください。
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -e .
+mkdir -p "$HOME/.vscode/extensions"
+ln -s "$PWD/vscode_extension" "$HOME/.vscode/extensions/ryota-nitto.paper-translator-0.1.0"
+```
+
+VS Code で `Developer: Reload Window` を実行し、エクスプローラーで PDF を右クリックして「PDF を日本語に翻訳」を選びます。複数の PDF を選択すると順番に翻訳し、各 PDF と同じフォルダに `_ja.pdf` を保存します。翻訳ログは「出力」パネルの `Paper Translator` チャンネルで確認できます。
+
+リポジトリを移動した場合は、新しい場所を指すようにシンボリックリンクを作り直してください。
 
 ## オプション: PyMuPDF Layout を使う
 

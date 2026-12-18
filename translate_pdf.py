@@ -2,7 +2,7 @@
 """
 PDF Academic Paper Translator
 Translates English PDF to Japanese, preserving layout.
-Output: English p1, Japanese p1, English p2, Japanese p2, ...
+Output: English and Japanese pages side by side.
 Translation: Google Translate (no Claude API)
 Fonts: Hiragino Mincho (JP) + Helvetica (ASCII)
 """
@@ -174,6 +174,8 @@ def fill_para_list(
     fontsize: float,
     line_height_factor: float = 1.32,
     background_rect: fitz.Rect | None = None,
+    *,
+    require_width_fit: bool = False,
 ) -> bool:
     """Render a list of formatted paragraphs into rect.
 
@@ -218,7 +220,7 @@ def fill_para_list(
                         continue
                     w = font.text_length(token, fontsize)
 
-            if y > rect.y1:
+            if y > rect.y1 or (require_width_fit and x + w > rect.x1):
                 return False
 
             tw.append((x, y), token, font=font, fontsize=fontsize)
@@ -526,11 +528,19 @@ def parse_block(block: dict) -> list[dict]:
 
 def get_table_rects(src_page: fitz.Page) -> list[fitz.Rect]:
     """Return bounding rects of all tables detected on the page."""
+    rotation = src_page.rotation
+    if rotation:
+        # Analyze in text coordinates. find_tables can change the crop box
+        # when it derotates a page internally.
+        src_page.set_rotation(0)
     try:
         tabs = src_page.find_tables()
         return [fitz.Rect(t.bbox) for t in tabs]
     except Exception:
         return []
+    finally:
+        if rotation:
+            src_page.set_rotation(rotation)
 
 
 def block_in_table(block_rect: fitz.Rect, table_rects: list[fitz.Rect],
@@ -874,7 +884,7 @@ def _scanned_block_to_paras(block: dict) -> list[dict]:
 
 def extract_scanned_paragraphs(src_page: fitz.Page) -> list[dict]:
     text_dict = get_page_text_dict(src_page)
-    page_rect = src_page.rect
+    page_rect = src_page.rect * src_page.derotation_matrix
     mid_x = (page_rect.x0 + page_rect.x1) / 2
     blocks: list[dict] = []
 
@@ -913,6 +923,8 @@ def fill_plain_columns(
     sans: fitz.Font,
     sans_bold: fitz.Font,
     fontsize: float,
+    *,
+    require_width_fit: bool = False,
 ) -> bool:
     line_height = fontsize * 1.42
     para_gap = fontsize * 0.82
@@ -939,6 +951,8 @@ def fill_plain_columns(
                     if not token:
                         continue
                     w = font.text_length(token, fontsize)
+            if require_width_fit and x + w > rect.x1:
+                return False
             tw.append((x, y), token, font=font, fontsize=fontsize)
             x += w
 
@@ -972,9 +986,11 @@ def render_scanned_translation_page(
     margin_y = 46
     rect = fitz.Rect(margin_x, margin_y, trans_page.rect.x1 - margin_x,
                      trans_page.rect.y1 - margin_y)
-    for size in [10.8, 10.0, 9.2, 8.4, 7.6, 6.9, 6.3]:
+    preferred_size = 12.0
+    for size in [preferred_size, 10.8, 10.0, 9.2, 8.4, 7.6, 6.9, 6.3]:
         if fill_plain_columns(trans_page, rect, plain_paras,
-                              mincho, mincho_bold, sans, sans_bold, size):
+                              mincho, mincho_bold, sans, sans_bold, size,
+                              require_width_fit=size == preferred_size):
             return True
     return False
 
@@ -1071,10 +1087,12 @@ def render_text_block(
     sans_bold: fitz.Font,
 ) -> bool:
     span = get_dominant_span(block)
-    base_size = (span["size"] if span else 10.0) * 0.9
+    preferred_size = span["size"] if span else 10.0
+    base_size = preferred_size * 0.9
     text_rect = _expanded_text_rect(block_rect, page.rect)
 
     for size, line_height in [
+        (preferred_size, 1.30),
         (base_size, 1.30),
         (base_size * 0.92, 1.28),
         (base_size * 0.84, 1.25),
@@ -1085,7 +1103,8 @@ def render_text_block(
     ]:
         if fill_para_list(page, text_rect, translated_paras,
                           mincho, mincho_bold, sans, sans_bold,
-                          size, line_height, background_rect=block_rect):
+                          size, line_height, background_rect=block_rect,
+                          require_width_fit=size == preferred_size):
             return True
     return False
 
@@ -1097,7 +1116,7 @@ def collect_text_ops(
     table_rects: list[fitz.Rect],
 ) -> tuple[list[dict], list[dict]]:
     src_page = src_doc[page_num]
-    page_rect = src_page.rect
+    page_rect = src_page.rect * src_page.derotation_matrix
     image_rects = _image_rects(src_page)
     text_ops: list[dict] = []
     table_ops: list[dict] = []
@@ -1107,7 +1126,7 @@ def collect_text_ops(
             continue
 
         block_rect = fitz.Rect(block["bbox"])
-        if not _is_translatable_block(block, src_page.rect, image_rects):
+        if not _is_translatable_block(block, page_rect, image_rects):
             continue
 
         if block_in_table(block_rect, table_rects):
@@ -1130,7 +1149,7 @@ def create_translated_page(
     sans: fitz.Font,
     sans_bold: fitz.Font,
 ) -> bool:
-    """Translate text on trans_page (an in-place copy of src_page)."""
+    """Draw translated text and its background masks on a blank overlay page."""
     if is_scanned_page(src_page):
         return render_scanned_translation_page(trans_page, src_page, translator,
                                                mincho, mincho_bold, sans, sans_bold)
@@ -1191,8 +1210,10 @@ def _fit_rect(src: fitz.Rect, dst: fitz.Rect) -> fitz.Rect:
     return fitz.Rect(x0, y0, x0 + width, y0 + height)
 
 
-def create_two_up_document(source_doc: fitz.Document) -> fitz.Document:
-    """Place each adjacent pair of pages side-by-side on one full sheet."""
+def create_two_up_document(
+    source_doc: fitz.Document, translation_doc: fitz.Document
+) -> fitz.Document:
+    """Place each original page twice and overlay its translation on the right."""
     if len(source_doc) == 0:
         return fitz.open()
 
@@ -1205,18 +1226,27 @@ def create_two_up_document(source_doc: fitz.Document) -> fitz.Document:
         sheet_height = base_rect.height
 
     output_doc = fitz.open()
-    for page_num in range(0, len(source_doc), 2):
+    for page_num, src_page in enumerate(source_doc):
         sheet = output_doc.new_page(width=sheet_width, height=sheet_height)
         left_cell = fitz.Rect(0, 0, sheet_width / 2, sheet_height)
         right_cell = fitz.Rect(sheet_width / 2, 0, sheet_width, sheet_height)
 
-        left_rect = _fit_rect(source_doc[page_num].rect, left_cell)
-        sheet.show_pdf_page(left_rect, source_doc, page_num, keep_proportion=True)
-
-        if page_num + 1 < len(source_doc):
-            right_rect = _fit_rect(source_doc[page_num + 1].rect, right_cell)
-            sheet.show_pdf_page(right_rect, source_doc, page_num + 1,
-                                keep_proportion=True)
+        left_rect = _fit_rect(src_page.rect, left_cell)
+        right_rect = _fit_rect(src_page.rect, right_cell)
+        rotation = src_page.rotation
+        if src_page.get_contents():
+            # show_pdf_page uses the source rectangle as a clip. Place the
+            # unrotated page and apply its rotation to both layers explicitly.
+            if rotation:
+                src_page.set_rotation(0)
+            try:
+                sheet.show_pdf_page(left_rect, source_doc, page_num, rotate=-rotation)
+                sheet.show_pdf_page(right_rect, source_doc, page_num, rotate=-rotation)
+            finally:
+                if rotation:
+                    src_page.set_rotation(rotation)
+        if translation_doc[page_num].get_contents():
+            sheet.show_pdf_page(right_rect, translation_doc, page_num, rotate=-rotation)
 
     return output_doc
 
@@ -1226,35 +1256,31 @@ def translate_pdf(input_path: str, output_path: str) -> None:
     translator = TranslationService()
     fonts = load_fonts()
 
-    with fitz.open(input_path) as source_doc, fitz.open() as output_doc:
-        output_doc.insert_pdf(source_doc)
+    with fitz.open(input_path) as source_doc, fitz.open() as translation_doc:
         total = len(source_doc)
         print(f"Pages: {total}", flush=True)
 
-        for page_num in reversed(range(total)):
-            output_doc.fullcopy_page(
-                page_num,
-                to=(page_num + 1 if page_num + 1 < total else -1),
-            )
-
         translated_pages = 0
-        for page_num in range(total):
+        for page_num, src_page in enumerate(source_doc):
             print(f"[{page_num + 1}/{total}] Translating...", flush=True)
-            if create_translated_page(output_doc[page_num * 2 + 1], source_doc[page_num],
-                                      translator, *fonts):
+            src_rect = src_page.rect * src_page.derotation_matrix
+            trans_page = translation_doc.new_page(width=src_rect.width, height=src_rect.height)
+            if create_translated_page(trans_page, src_page, translator, *fonts):
                 translated_pages += 1
 
         if not translated_pages:
             raise TranslationError("PDF に描画できた日本語訳がありません")
 
-        print("Creating 2-up layout...", flush=True)
-        with create_two_up_document(output_doc) as two_up_doc:
-            print("Subsetting fonts...", flush=True)
-            try:
-                two_up_doc.subset_fonts()
-            except Exception as e:
-                print(f"  [warn] font subsetting failed: {e}", file=sys.stderr)
+        print("Subsetting translation fonts...", flush=True)
+        try:
+            # Subsetting a merged document can rewrite the widths of fonts
+            # embedded in the source PDF, changing the original typesetting.
+            translation_doc.subset_fonts()
+        except Exception as e:
+            print(f"  [warn] font subsetting failed: {e}", file=sys.stderr)
 
+        print("Creating 2-up layout...", flush=True)
+        with create_two_up_document(source_doc, translation_doc) as two_up_doc:
             print(f"Saving: {output_path}", flush=True)
             with tempfile.TemporaryDirectory(dir=Path(output_path).parent,
                                              prefix=".paper-translator-") as temp_dir:

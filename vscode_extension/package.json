@@ -1,0 +1,33 @@
+{
+  "name": "paper-translator",
+  "displayName": "Paper Translator",
+  "description": "Translate PDFs to Japanese from the VS Code Explorer.",
+  "publisher": "ryota-nitto",
+  "version": "0.1.0",
+  "engines": {
+    "vscode": "^1.74.0"
+  },
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "paperTranslator.translatePdf",
+        "title": "PDF を日本語に翻訳"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "paperTranslator.translatePdf",
+          "when": "false"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "paperTranslator.translatePdf",
+          "when": "resourceScheme == file && !explorerResourceIsFolder && resourceExtname =~ /^\\.pdf$/i"
+        }
+      ]
+    }
+  }
+}
